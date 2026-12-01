@@ -28,3 +28,5 @@ Who did what:
 **Before the deploy:** the `cmapi-git-bot` token needs **Actions: Read** (owner action). Without it, `pr_checks` gets a 403.
 
 Filed from this review: #775 (Low, Backlog).
+
+**After the merge attempt.** CI's `reference-code` job failed on `7f716f69`: `tests/core/test_config_repo_ci.py` imported `cmapi.core.git.github`, which needs structlog, and that job's environment does not install it. The coordinator changed the test to read `CI_WORKFLOW` from `github.py`'s source, the pattern the same file already uses for `pr_checks.py`. With the reference venv, which also lacks structlog: 5 passed, 18 skipped (those need the Kyverno CLI).
