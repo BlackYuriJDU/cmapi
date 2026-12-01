@@ -24,7 +24,6 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from cmapi.core import kube_yaml
 from cmapi.core.clients.kube import ClusterUnreachable, KubeError
 from cmapi.core.context import AppContext
 from cmapi.core.db.models import JobRow
@@ -34,7 +33,7 @@ from cmapi.core.git.oplog import Op
 from cmapi.core.lifecycle import Event as E, State as S
 from cmapi.core.observability import MERGE_CONFLICTS
 from cmapi.core.render.manifests import folder
-from cmapi.core.sync import ApplyDelivery, confirmed_by_read
+from cmapi.core.sync import ApplyDelivery, PruneRefused, confirmed_by_read
 from cmapi.jobs.delivery import (ADOPTION_STALE, APPLY_STARTED, adoption_stored, adoption_writes, apply_started, end_adoption,
                                  end_pr, mark_apply_started, mode_of, planned, pr_of, request_context)
 
@@ -71,7 +70,7 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
     started = apply_started(repo, row) == head
     where = folder(row.cluster_id, row.namespace)
     files = planned(row)
-    removed = {p: row.plan["prev"][p] for p, t in row.plan["files"].items() if t is None and p in (row.plan.get("prev") or {})}
+    previous = row.plan.get("prev") or {}
     current = ctx.git.branch_head(row.pr["branch"])
     if current != head:
         if _adopt_merged(ctx, repo, jobs, row, job):
@@ -79,7 +78,7 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
         return _stop(ctx, repo, jobs, row, job, f"the PR head moved from {head[:8]} to {(current or 'nothing')[:8]}", started)
     if ctx.git.tree_files(head, where) != files:
         return _stop(ctx, repo, jobs, row, job, f"the branch's folder at {head[:8]} is not the approved plan", started)
-    check = ctx.git.merge_check(head, where, row.plan.get("prev") or {}, row.plan["files"])
+    check = ctx.git.merge_check(head, where, previous, row.plan["files"])
     if not check.ok:
         if _adopt_merged(ctx, repo, jobs, row, job):
             return
@@ -115,25 +114,14 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
         jobs.fence()
         with Op("apply", head_sha=head) as op:
             n = d.apply_folder(writes)
-            pruned = 0
-            if removed:
-                # A file rename removes a path, not the Kubernetes objects retained in another file.
-                def identity(doc):
-                    meta = doc["metadata"]
-                    return doc["kind"], meta.get("namespace", row.namespace), meta["name"]
-
-                retained = {identity(doc) for text in files.values() for doc in kube_yaml.load_all(text)}
-                obsolete = {}
-                for path, text in removed.items():
-                    docs = [doc for doc in kube_yaml.load_all(text) if identity(doc) not in retained]
-                    if docs:
-                        obsolete[path] = kube_yaml.dump_all(docs, sort_keys=False)
-                pruned = d.prune_objects(row.namespace, obsolete)
+            pruned = d.prune_objects(row.namespace, files, previous)
             cache = _reader_cache(ctx, row.cluster_id)
-            ok, why = confirmed_by_read(_live(cache), row.namespace, files, row.plan.get("prev") or {}, **_rules(ctx))
+            ok, why = confirmed_by_read(_live(cache), row.namespace, files, previous, **_rules(ctx))
             op.set(objects=n, pruned=pruned, confirmed=ok, reason=why)
         if not ok:
             raise _NotYet(why)
+    except PruneRefused as exc:                          # the plan is applied and nothing was deleted: waiting cannot fix it
+        return _stop(ctx, repo, jobs, row, job, str(exc), started)
     except KubeError as exc:
         if exc.status == 409 and adoption_stored(row) is not None:   # a precondition of adoption_writes
             return _stop(ctx, repo, jobs, row, job, f"{ADOPTION_STALE}: {str(exc)[:160]}", started)

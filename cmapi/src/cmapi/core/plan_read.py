@@ -89,12 +89,24 @@ def _docs(files: Mapping[str, str | None]) -> Iterator[dict[str, Any]]:
 
 
 def _identity(doc: Mapping[str, Any], namespace: str) -> tuple[str, str | None, str]:
-    """(kind, namespace, name), with the request's namespace for a namespaced object that names none, as apply mode's
-    prune reads it (jobs/watch_sync.py). A Namespace has none."""
+    """(kind, namespace, name), with the request's namespace for a namespaced object that names none. A Namespace has none."""
     meta = doc["metadata"]
     if doc["kind"] == "Namespace":
         return "Namespace", None, meta["name"]
     return doc["kind"], meta.get("namespace") or namespace, meta["name"]
+
+
+def removed_objects(namespace: str, files: Mapping[str, str | None],
+                    previous: Mapping[str, str | None] | None) -> list[tuple[str, str | None, str]]:
+    """Each object the previous folder holds and the plan does not, by kind, namespace and name, in the previous folder's
+    order. Per object, not per file (#754): an object dropped from a file that stays is removed, and one that moved to
+    another file is not. The Namespace is left out: only a delete removes it, through its own prune.
+
+    read_plan requires each of them absent, and apply mode's prune (core/sync.py ApplyDelivery.prune_objects) deletes
+    each, so the deliverer removes exactly what the read then checks."""
+    planned = {_identity(d, namespace) for d in _docs(files)}
+    before = dict.fromkeys(_identity(d, namespace) for d in _docs(previous or {}))
+    return [i for i in before if i not in planned and i[0] != "Namespace"]
 
 
 _MILLI = Decimal("0.001")
@@ -246,10 +258,8 @@ def read_plan(get: Getter, namespace: str, files: Mapping[str, str | None], prev
     before = {_identity(d, namespace): d for d in _docs(previous or {})}
     out: list[Difference] = []
     counts = dict.fromkeys(_ORDER, 0)
-    idents = set()
     for doc in planned:
         ident = _identity(doc, namespace)
-        idents.add(ident)
         kind = ident[0]
         if kind not in counts:
             continue
@@ -272,7 +282,7 @@ def read_plan(get: Getter, namespace: str, files: Mapping[str, str | None], prev
         elif kind == "RoleBinding" and _grant(doc) != _grant(live):
             out.append(Difference(obj, "roleRef and subjects", {k: doc.get(k) for k in ("roleRef", "subjects")},
                                   {k: live.get(k) for k in ("roleRef", "subjects")}))
-    removed = [i for i in before if i not in idents and i[0] != "Namespace"]
+    removed = removed_objects(namespace, files, previous)
     for ident in removed:
         live, failed = read(ident)
         if failed:

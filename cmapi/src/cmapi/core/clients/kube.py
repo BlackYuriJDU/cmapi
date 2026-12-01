@@ -363,8 +363,11 @@ class KubeClient:
         return self._object(r, path)
 
     def delete(self, kind: str, namespace: str | None, name: str) -> None:
+        from urllib.parse import quote
+
         path = resource_path(kind, namespace)
-        r = self._request("DELETE", f"{path}/{name}")
+        # Quoted: httpx reads "#" and "?" in a name as the start of a fragment or a query, and would delete another object.
+        r = self._request("DELETE", f"{path}/{quote(name, safe='')}")
         if r.status_code not in (200, 202, 404):
             raise self._error(r.status_code, path, r.text)
 
