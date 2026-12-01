@@ -143,7 +143,7 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
 def _adopt_merged(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) -> bool:
     """A person merged the PR: adopted through the merge job's post-merge check (merged, then watch_sync applies from main), and
     True. False while the PR is open or closed unmerged, and the caller's refusal stands."""
-    state = ctx.git.pr_status(pr_of(row))
+    state = ctx.git.pr_status(pr_of(row), ci=False)
     if state.state != "merged":
         return False
     from cmapi.jobs.merge import _merged

@@ -259,17 +259,18 @@ class GiteaProvider(HostGitProvider):
                 return self._pr_ref(p)
         return None
 
-    def pr_status(self, pr: PrRef) -> PrStatus:
+    def pr_status(self, pr: PrRef, *, ci: bool = True) -> PrStatus:
         r = self._call("pr_status", "GET", f"{self._repo()}/pulls/{pr.number}")
         if r.status_code != 200:
             raise GitUnavailable(f"PR {pr.number}: {r.status_code}")
         p = r.json()
         head = p["head"]["sha"]
         checks: dict[str, CheckState] = {}
-        s = self._call("pr_checks", "GET", f"{self._repo()}/commits/{head}/status", ok=(200, 404))
-        if s.status_code == 200:
-            for st in s.json().get("statuses") or []:
-                checks[st["context"]] = {"success": "success", "pending": "pending"}.get(st["status"], "failure")
+        if ci:
+            s = self._call("pr_checks", "GET", f"{self._repo()}/commits/{head}/status", ok=(200, 404))
+            if s.status_code == 200:
+                for st in s.json().get("statuses") or []:
+                    checks[st["context"]] = {"success": "success", "pending": "pending"}.get(st["status"], "failure")
         state = "merged" if p.get("merged") else ("open" if p["state"] == "open" else "closed")
         return PrStatus(state=state, checks=checks, merge_sha=p.get("merge_commit_sha") if p.get("merged") else None, head_sha=head)
 

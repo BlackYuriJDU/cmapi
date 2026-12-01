@@ -355,7 +355,7 @@ class HostGitProvider:
         """Open it, or return the one that exists for the branch. Its head must be head."""
         raise NotImplementedError
 
-    def pr_status(self, pr: PrRef) -> PrStatus:
+    def pr_status(self, pr: PrRef, *, ci: bool = True) -> PrStatus:
         raise NotImplementedError
 
     def merge(self, pr: PrRef, expected_head: str) -> str:

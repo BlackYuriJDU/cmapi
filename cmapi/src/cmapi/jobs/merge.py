@@ -57,7 +57,7 @@ def _merge(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
     after_apply = row.status in AFTER_APPLY
     pinned = row.pr.get("applied_head") if after_apply else ((job.payload or {}).get("head") or row.pr["head"])
     pr = pr_of(row)
-    state = ctx.git.pr_status(pr)
+    state = ctx.git.pr_status(pr, ci=False)
     if state.state == "merged":
         return _merged(ctx, repo, jobs, row, job, state.merge_sha or "", adopted=True)
     if state.state == "closed":

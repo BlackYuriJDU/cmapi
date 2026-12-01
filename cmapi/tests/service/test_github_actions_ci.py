@@ -73,6 +73,15 @@ def checks(**kw):
     return dict(provider(**kw).pr_status(PR).checks)
 
 
+def test_state_only_read_skips_the_actions_api():
+    seen = []
+
+    status = provider(seen=seen).pr_status(PR, ci=False)
+
+    assert status.state == "open" and status.checks == {}
+    assert [r.url.path for r in seen] == ["/repos/o/r/pulls/7"]
+
+
 def test_host_ci_is_on_by_default_and_the_worker_posts_cmapi_check_alone():
     git = GitHubProvider(API, "o/r", "token")
     assert (git.external_ci, git.post_statuses, git.posts_ci) == (True, True, False)

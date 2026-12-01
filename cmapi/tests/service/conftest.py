@@ -272,7 +272,7 @@ class FakeGit(HostGitProvider):
         branch = next((b for b, h in self.heads.items() if h == sha and b in self.branches), None)
         return (self.owners.get(branch) or (None,))[0]
 
-    def pr_status(self, pr):
+    def pr_status(self, pr, *, ci=True):
         self._check()
         p = self.prs[pr.number]
         head = self.heads[pr.branch] if pr.branch in self.heads else pr.head_sha

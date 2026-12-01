@@ -269,7 +269,7 @@ class GitHubProvider(HostGitProvider):
         return [self._pr_ref(p) for p in self._pages("pr_list", f"{self._repo()}/pulls", None, state="open")
                 if p["head"]["ref"].startswith(prefix)]
 
-    def pr_status(self, pr: PrRef) -> PrStatus:
+    def pr_status(self, pr: PrRef, *, ci: bool = True) -> PrStatus:
         r = self._call("pr_state", "GET", f"{self._repo()}/pulls/{pr.number}", ok=(200,))
         if r.status_code != 200:
             text = self.host_text(r)
@@ -282,7 +282,7 @@ class GitHubProvider(HostGitProvider):
                             head_sha=head)
         # CI counts only for the head this request approved (pr.head_sha, the head the PR was opened on). A PR the host reports
         # on another head, or on none, gives no CI: the worker fails its cmapi check on the head_sha returned here.
-        checks = self._actions_checks(pr) if self.external_ci and head and head == pr.head_sha else {}
+        checks = self._actions_checks(pr) if ci and self.external_ci and head and head == pr.head_sha else {}
         return PrStatus(state="open", checks=checks, head_sha=head)
 
     def _actions_checks(self, pr: PrRef) -> dict[str, CheckState]:
