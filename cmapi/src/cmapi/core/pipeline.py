@@ -236,6 +236,11 @@ class Pipeline:
             raise folder_not_yaml(ns, errors)
         return files, sha
 
+    def read_folder(self, cluster_id: str, ns: str) -> tuple[dict[str, str], str]:
+        """The namespace's folder on the default branch and its head: the files a plan starts from, checked as a plan checks
+        them (502 git-unavailable, 409 folder-not-utf8 or folder-not-yaml)."""
+        return self._read_folder(cluster_id, ns)
+
     def removable_folder(self, cluster_id: str, ns: str, ref: str) -> dict[str, str]:
         """Every path a delete of the namespace removes: each file of its folder at ref, at any depth, whatever made it (#616).
         A submodule is refused: its removal also changes .gitmodules at the repository's root, outside the folder, which the
@@ -266,15 +271,18 @@ class Pipeline:
 
     # ---- plan a create or update
     def plan_namespace(self, who: Identity, cluster_id: str, body: Mapping[str, Any], *, action: str,
-                       if_match: str | None = None, reason: str | None = None) -> Plan:
+                       if_match: str | None = None, reason: str | None = None, requester: Requester | None = None) -> Plan:
+        """`requester`: who the request is for, when the caller already knows it (an operation's step: the person who started
+        the run, sent by svc-cmapi-workflows, docs/02 rule 4). Otherwise it is resolved from `who` and `onBehalfOf`."""
         try:
-            return self._plan_namespace(who, cluster_id, body, action=action, if_match=if_match, reason=reason)
+            return self._plan_namespace(who, cluster_id, body, action=action, if_match=if_match, reason=reason,
+                                        requester=requester)
         except Problem as exc:
             count_refusal(exc)
             raise
 
     def _plan_namespace(self, who: Identity, cluster_id: str, body: Mapping[str, Any], *, action: str,
-                        if_match: str | None = None, reason: str | None = None) -> Plan:
+                        if_match: str | None = None, reason: str | None = None, requester: Requester | None = None) -> Plan:
         st = self.registry.writable(cluster_id)
         env = st.policy.environment
         self.check_env_served(env)
@@ -285,7 +293,7 @@ class Pipeline:
         if action == "create":
             check_name(ns, self.reserved)
             check_not_unmanaged(ns, cache.namespace(ns))
-        requester = self.requester_for(who, body.get("onBehalfOf"))
+        requester = requester or self.requester_for(who, body.get("onBehalfOf"))
         if action == "create":
             # The label is only written at create; refuse here, not as a 422 from the API server at apply. The refusal is
             # explicit: a ValueError that escapes a route is the service's fault, 500 internal-error (#648).

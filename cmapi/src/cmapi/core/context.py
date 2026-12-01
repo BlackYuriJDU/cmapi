@@ -26,6 +26,7 @@ from cmapi.core.identity.directory import CachedDirectory
 from cmapi.core.identity.keycloak_admin import KeycloakAdminDirectory, split_issuer
 from cmapi.core.listquery import Lister, Sorts, severity
 from cmapi.core.observability import AUTO_PAUSED, CONFIG_INFO, POLICY_MODE, VALIDATOR_WAIT
+from cmapi.core.operations import Operations
 from cmapi.core.pipeline import Pipeline
 from cmapi.core.placement import PlacementSettings
 from cmapi.core.policybundle import PolicyBundle
@@ -60,6 +61,9 @@ class AppContext:
     usage: UsageSource = field(default_factory=NoUsage)         # capacity.yaml usage.source: live 14-day usage (#310)
     analysis: AnalysisSettings = field(default_factory=lambda: AnalysisSettings(None, set()))   # analysis.yaml thresholds
     placement: PlacementSettings = field(default_factory=lambda: PlacementSettings(None))   # placement.yaml (#21)
+    # integrations.yaml `operations`, the templates of this build and the engine (#26). A value integrations.yaml cannot hold
+    # stops the start; an engine with no adapter in this build answers 503 operations-engine-unavailable at POST.
+    operations: Operations = field(default_factory=lambda: Operations.from_integrations(None))
 
     def auto_paused(self, session: Any = None) -> bool:
         """Whether an admin paused auto-approval. With `session`, read in the caller's transaction: pipeline.submit holds a
@@ -190,7 +194,7 @@ def build_context(settings: Settings, *, start_registry: bool = True, import_sou
                      delivery=DeliveryConfig.from_integrations(integrations), integrations=integrations,
                      capacity_cfg=capacity_cfg, capacity=capacity_settings, issuer=issuer, audience=audience, bundle=policy_bundle,
                      limiter=RateLimiter(limits=dict(cfg.rate_limits)), usage=usage, analysis=analysis,
-                     placement=placement)
+                     placement=placement, operations=Operations.from_integrations(integrations))
     reserved = (inst.get("namespaces") or {}).get("reservedPatterns") or []
     ctx.pipeline = Pipeline(cfg, registry, git, validator, capacity, directory, reserved, auto_paused=ctx.auto_paused,
                             usage=usage)

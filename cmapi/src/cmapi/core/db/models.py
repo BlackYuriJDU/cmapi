@@ -318,3 +318,70 @@ class NamespaceVerdictRow(Base):
     verdict: Mapped[str] = mapped_column(String(30), primary_key=True)
     kind: Mapped[str] = mapped_column(String(8), nullable=False)
     evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+
+
+RUN_PHASES = ("Pending", "Running", "Succeeded", "Failed", "Error", "Stopped")
+STEP_PHASES = ("Pending", "Running", "Waiting", "Succeeded", "Skipped", "Failed", "Error", "Stopped")
+
+
+def _among(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN (" + ", ".join(f"'{v}'" for v in values) + ")"
+
+
+class OperationRow(Base):
+    """One run of an operation template (story #26, migration 0013; docs/02, "One step library, any engine"). The status of
+    record of GET /api/v1/operations/{id}: its phase, the run's steps (OperationStepRow) and, once finished, its report."""
+    __tablename__ = "operations"
+    __table_args__ = (
+        CheckConstraint(_among("phase", RUN_PHASES), name="ck_op_phase"),
+        CheckConstraint("(finished_at IS NULL) = (phase IN ('Pending', 'Running'))", name="ck_op_finished"),
+        CheckConstraint("(idempotency_key IS NULL) = (idempotency_fingerprint IS NULL)", name="ck_op_idempotency"),
+        CheckConstraint("(cancel_requested_at IS NULL) = (cancel_requested_by IS NULL)", name="ck_op_cancel"),
+        Index("uq_op_idempotency", "started_by_sub", "idempotency_key", unique=True,
+              postgresql_where=text("idempotency_key IS NOT NULL")),
+        Index("idx_op_started", "started_at"),
+        Index("idx_op_active", "phase", postgresql_where=text("finished_at IS NULL")),
+    )
+    operation_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    template: Mapped[str] = mapped_column(String(80), nullable=False)
+    parameters: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    engine: Mapped[str] = mapped_column(String(20), nullable=False)
+    run_name: Mapped[str] = mapped_column(String(253), nullable=False)
+    phase: Mapped[str] = mapped_column(String(20), nullable=False, server_default="Pending")
+    environments: Mapped[list[str] | None] = mapped_column(JSONB)          # None: instance-wide
+    started_by_sub: Mapped[str] = mapped_column(String(100), nullable=False)
+    started_by: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)   # Identity.record() with roles and groups
+    idempotency_key: Mapped[str | None] = mapped_column(String(100))
+    idempotency_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    cancel_requested_by: Mapped[str | None] = mapped_column(String(100))
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(),
+                                                 onupdate=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class OperationStepRow(Base):
+    """One step of a run, or one item of a fan-out step (item '' for a step that is not fanned out). Its phase is the progress
+    the API reports; its attempts and last_error are the template's retry block at work."""
+    __tablename__ = "operation_steps"
+    __table_args__ = (
+        CheckConstraint(_among("phase", STEP_PHASES), name="ck_opstep_phase"),
+        CheckConstraint("attempts >= 0", name="ck_opstep_attempts"),
+        CheckConstraint("(finished_at IS NULL) = (phase IN ('Pending', 'Running', 'Waiting'))", name="ck_opstep_finished"),
+        Index("idx_opstep_active", "phase", "cluster_id", postgresql_where=text("phase IN ('Running', 'Waiting')")),
+    )
+    operation_id: Mapped[str] = mapped_column(String(40), ForeignKey("operations.operation_id"), primary_key=True)
+    step: Mapped[str] = mapped_column(String(80), primary_key=True)
+    item: Mapped[str] = mapped_column(String(253), primary_key=True, server_default="")
+    cluster_id: Mapped[str] = mapped_column(String(63), nullable=False, server_default="")
+    phase: Mapped[str] = mapped_column(String(20), nullable=False, server_default="Pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    inputs: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    outputs: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(),
+                                                 onupdate=func.now())

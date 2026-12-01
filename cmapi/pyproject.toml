@@ -40,7 +40,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 cmapi = ["core/db/migrations/*.py", "core/db/migrations/versions/*.py", "core/db/alembic.ini", "contract/changelog.json", "contract/samples.json",
-         "tools/reference_instance/*.yaml"]
+         "tools/reference_instance/*.yaml", "ops/templates/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

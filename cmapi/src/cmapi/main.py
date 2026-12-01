@@ -42,7 +42,7 @@ from cmapi.core.models import NUL_REFUSED, SURROGATE_CODE
 from cmapi.core.problem_docs import problem_html, problems_index_html
 from cmapi.core.observability import configure_logging, instrument, log, start_metrics
 from cmapi.core.tiers import TierError
-from cmapi.routers import EXAMPLE_CLUSTER, admin, health, me, rate_limit, requests
+from cmapi.routers import EXAMPLE_CLUSTER, admin, health, me, operations, rate_limit, requests
 from cmapi.settings import Settings, settings
 
 STATIC = Path(os.environ.get("CMAPI_STATIC_DIR", "/opt/app-root/static"))
@@ -201,7 +201,7 @@ def api_app(cfg: InstanceConfig, issuer: str, lifespan: Any = None,
     app.include_router(health.router)
     app.include_router(health.version_router)
     # The core routers always, then the router of each plugin that plugins.yaml enables (core/plugins.py).
-    authed_routers = (me.router, requests.router, admin.router, *cfg.plugins.routers())
+    authed_routers = (me.router, requests.router, operations.router, admin.router, *cfg.plugins.routers())
     # Each route that takes a token takes one from its caller's bucket, after the sign-in (routers/__init__.py, rate_limit;
     # #689). The routes with no token (the version, health, the problem pages, the docs) have no caller to count.
     for r in authed_routers:
