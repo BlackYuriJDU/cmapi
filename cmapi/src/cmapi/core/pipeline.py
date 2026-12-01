@@ -21,8 +21,8 @@ import yaml
 from cmapi.capacity.usage import NoUsage, UsageSource, plan_usage
 from cmapi.core import kube_yaml
 from cmapi.core.adoption import (ADOPT_PERMISSION, INSTANCE_LABEL, SYNC_OPTIONS_ANNOTATION, UNADOPTED_KINDS, Owner, Standing,
-                                 actionable_count, adopted_files, object_findings, snapshot, snapshot_hash, standing,
-                                 unmanaged_phrase)
+                                 actionable_count, adopted_files, held_owned_keys, object_findings, snapshot,
+                                 snapshot_hash, standing, unmanaged_phrase)
 from cmapi.core.approvals import BEYOND_FACTS, ApprovalLedger, Requirement
 from cmapi.core.capacity_backend import CapacityHold, SimulatedCapacity, capacity_exceeded
 from cmapi.core.capacity_ledger import binding_hard, quota_facts, totals_of
@@ -764,6 +764,9 @@ class Pipeline:
             findings.append(Finding("cmapi", "instance-label", path,
                                     f"label {INSTANCE_LABEL}={live_labels[INSTANCE_LABEL]}: Argo CD tracks by annotation here, "
                                     "so the label names no owner; kept as it is", "warning"))
+        # A key of cmapi's or of an operator that an object already holds: kept (D3), and judged, since no request set it.
+        findings += [Finding("cmapi", f.code, f.path, f.message, "warning")
+                     for f in held_owned_keys(snap, owner, self.cfg.metadata)]
         kept, beyond = object_findings(snap, cluster_id=cluster_id, environment=env, tiers=self.cfg.tiers)
         findings += [Finding("cmapi", f.code, f.path, f.message, "warning") for f in kept]
         others = self._unadopted_counts(cluster_id, ns)

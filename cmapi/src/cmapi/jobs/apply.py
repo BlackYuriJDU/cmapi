@@ -21,6 +21,7 @@ through the merge job's post-merge check, never failed (the arbitration, row 16;
 """
 from __future__ import annotations
 
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
@@ -151,9 +152,13 @@ def _adopt_merged(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: J
 
 def _wait(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow, why: str, started: bool) -> None:
     """Not confirmed yet, or the cluster cannot be read: wait at pollInterval, with the reason on the request once. The clock
-    starts at apply_started (or the job, before it); past syncTimeout the request is sync_failed, never failed."""
+    starts at apply_started (or the job, before it); past syncTimeout the request is sync_failed, never failed. A :retry
+    restarts it (`since`, routers/requests.py), as for watch_sync: the first apply_started would leave it one read."""
     marks = [e.at for e in repo.events(row.request_id) if e.event == APPLY_STARTED]
     since = marks[-1] if marks and started else job.created_at
+    retried = (job.payload or {}).get("since")
+    if retried:
+        since = max(since, datetime.fromisoformat(retried))
     waited = (utcnow() - since).total_seconds()
     if waited > ctx.delivery.sync_timeout_seconds:
         return _stop(ctx, repo, jobs, row, job, f"not confirmed after {int(waited)} s: {why[:160]}", started)
