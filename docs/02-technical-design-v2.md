@@ -742,6 +742,8 @@ An imported cluster with no clusters.yaml entry is read-only: reads work, and wr
 
 ```yaml
 # config/clusters.yaml: policy and classification per cluster; connections come from imports
+# (the design's shape. Built, #264: the entries sit under the one key clusters, and syncSignal notify (#767) and a
+# non-empty metadata (#768) stop the start. examples/config/clusters.yaml is this cluster in the shape that loads)
 - clusterId: OCP_GF1
   environment: prod
   gitopsPath: clusters/OCP_GF1
@@ -2576,7 +2578,7 @@ cmapi runs fully with no Argo Workflows, no Argo Events and no Argo CD Notificat
 
 Argo CD Notifications ships with OpenShift GitOps, so it is the cheapest to switch on, but it is still switched on per cluster.
 
-**Configuration.** One file, read at startup and on /admin/reload. A cluster's entry in clusters.yaml can override the sync signal, so notifications roll out one cluster at a time.
+**Configuration.** One file, read at startup and on /admin/reload. A cluster's entry in clusters.yaml can override the sync signal, so notifications roll out one cluster at a time. *Not built (#767): an entry takes only `poll`, and another value stops the start (#264).*
 
 ```yaml
 # config/integrations.yaml

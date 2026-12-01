@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 import yaml
 
+from cmapi.core.capacity import CapacitySettings
 from cmapi.core.ports import CapacityResult, Finding, PrRef
 from cmapi.core.tiers import qty
 
@@ -204,19 +205,21 @@ class KubeCluster:
 
 class SimulatedCapacity:
     def __init__(self, clusters_yaml: str, cluster: KubeCluster):
-        cfg = yaml.safe_load(Path(clusters_yaml).read_text())
-        self.clusters, self.over, self.targets = cfg["clusters"], cfg["overcommit"], cfg["targets"]["commitment"]
+        path = Path(clusters_yaml)
+        self.clusters = yaml.safe_load(path.read_text())["clusters"]
+        self.capacity = CapacitySettings(yaml.safe_load(path.with_name("capacity.yaml").read_text()))
         self.k = cluster
 
     def check(self, cluster_id: str, environment: str, cpu_delta: float, memory_delta: float) -> CapacityResult:
         size = self.clusters[cluster_id]["simulatedCapacity"]
         committed_cpu = sum(qty(r["cpu"][1] or "0") for r in self.k.managed_namespaces())
         committed_mem = sum(qty(r["memory"][1] or "0") for r in self.k.managed_namespaces())
-        cap_cpu = qty(size["cpu"]) * Decimal(str(self.over["cpu"]))
-        cap_mem = qty(size["memory"]) * Decimal(str(self.over["memory"]))
+        settings = self.capacity.env(environment)
+        cap_cpu = qty(size["cpu"]) * settings.overcommit["cpu"]
+        cap_mem = qty(size["memory"]) * settings.overcommit["memory"]
         ratios = {"cpu": (committed_cpu + Decimal(str(cpu_delta))) / cap_cpu,
                   "memory": (committed_mem + Decimal(str(memory_delta))) / cap_mem}
         worst = max(ratios, key=ratios.get)
         r = float(ratios[worst])
-        status = "exceeded" if r > 1 else "warn" if r >= self.targets["warn"] else "fits"
+        status = "exceeded" if r > 1 else "warn" if r >= float(settings.warn) else "fits"
         return CapacityResult(status, True, worst, {k: round(float(v), 3) for k, v in ratios.items()})

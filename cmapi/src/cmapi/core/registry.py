@@ -35,7 +35,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import urlparse
 
 import httpx
@@ -226,7 +226,7 @@ def _placement_problem(block: Any) -> str | None:
     `maxNamespaces`, `overcommit` "overrides the environment default", `weight` "0 to 2; biases the placement score")."""
     if not isinstance(block, Mapping):
         return "must be a mapping"
-    unknown = sorted(set(block) - PLACEMENT_KEYS)
+    unknown = sorted(map(str, set(block) - PLACEMENT_KEYS))      # as text: keys of two types do not sort
     if unknown:
         return f"has unknown keys {unknown}; it takes {sorted(PLACEMENT_KEYS)}"
     if "enabled" in block and not isinstance(block["enabled"], bool):
@@ -300,7 +300,11 @@ def _entries(raw: Any) -> tuple[list[tuple[Any, Any]], list[str]]:
     if entries is None:
         return [], problems
     if isinstance(entries, Mapping):
-        return list(entries.items()), problems
+        # A key such as 42 or null is not text, and no import Secret's cluster ID, which is text, would ever be that cluster.
+        named = [(cid, e) for cid, e in entries.items() if isinstance(cid, str) and cid]
+        problems += [f"cluster {cid!r}: a cluster ID is text, and not empty: put a value such as 42 or true in quotes"
+                     for cid in entries if not (isinstance(cid, str) and cid)]
+        return named, problems
     if not isinstance(entries, list):
         return [], [*problems, f"clusters is a mapping of cluster ID to entry or a list of entries, not a "
                                f"{type(entries).__name__}"]
@@ -314,10 +318,52 @@ def _entries(raw: Any) -> tuple[list[tuple[Any, Any]], list[str]]:
     return out, problems
 
 
+def _twice_written_keys(node: yaml.Node | None, done: set[int]) -> Iterator[str]:
+    """Each key that a mapping of the file writes twice, with its line (#264's review). YAML 1.2.2, 3.2.1.1, says of a
+    mapping that "each of the keys is unique" (https://yaml.org/spec/1.2.2/#3211-nodes), and PyYAML 6.0.2 does not check:
+    its `construct_mapping` runs `mapping[key] = value` for each pair, so the last one stays and nothing is said
+    (https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145, both read 2026-12-01). A cluster written
+    twice, with `writes: false` only the first time, loaded as a writable cluster.
+
+    This reads the nodes that `yaml.compose` returns, where each mapping still holds the pairs as the file writes them. A
+    key that a merge (`<<: *base`) brings and the entry writes again is therefore not a duplicate, and still overrides."""
+    if node is None or id(node) in done:       # an alias (`*base`) is the node of its anchor: read once
+        return
+    done.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        seen: set[tuple[str, str]] = set()
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                if (key.tag, key.value) in seen:
+                    yield f"line {key.start_mark.line + 1}: the key {key.value!r} is written twice in one mapping"
+                seen.add((key.tag, key.value))
+            yield from _twice_written_keys(value, done)
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            yield from _twice_written_keys(item, done)
+
+
+def _document(path: Path) -> tuple[Any, list[str]]:
+    """The content of clusters.yaml and the keys that it writes twice. A file that is not YAML is a ConfigError that names
+    the file and the line, as every other problem of the file is, instead of PyYAML's own error."""
+    text = path.read_text()
+    try:
+        twice = list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set()))
+        return yaml.safe_load(text), twice
+    except (yaml.YAMLError, ValueError) as exc:    # ValueError: a value that reads as a date and is none, 2026-13-45
+        mark = getattr(exc, "problem_mark", None)
+        where = f"line {mark.line + 1}: " if mark else ""
+        why = getattr(exc, "problem", None) or exc
+        raise ConfigError([f"clusters.yaml: {where}not YAML that can be read: {why}"]) from exc
+
+
 def load_policies(path: Path, allowed_environments: set[str],
                   token_defaults: TokenPolicy = TokenPolicy()) -> dict[str, ClusterPolicy]:
-    """The clusters.yaml entries, each checked: a problem anywhere stops the start with every problem named (ConfigError)."""
-    items, problems = _entries(yaml.safe_load(path.read_text()))
+    """The clusters.yaml entries, each checked. A problem anywhere stops the start (ConfigError) with every problem of the
+    file's shape named, and the first problem of each entry that has one."""
+    raw, twice = _document(path)
+    items, problems = _entries(raw)
+    problems = twice + problems
     out: dict[str, ClusterPolicy] = {}
     seen: set[str] = set()
     for cid, e in items:
@@ -332,9 +378,24 @@ def load_policies(path: Path, allowed_environments: set[str],
         if unknown:
             problems.append(f"cluster {cid}: unknown keys {unknown}; an entry takes {sorted(CLUSTER_KEYS)}")
             continue
+        if e.get("clusterId", cid) != cid:
+            # In the mapping form the key is the ID: another clusterId inside the entry would be dropped, silently.
+            problems.append(f"cluster {cid}: clusterId {e['clusterId']!r} is not the key of its entry, {cid!r}: leave it out")
+            continue
         env = e.get("environment")
-        if env not in allowed_environments:
+        if not isinstance(env, str) or env not in allowed_environments:      # a list is not hashable: no `in` for it
             problems.append(f"cluster {cid}: environment {env!r} is not served by this instance")
+            continue
+        writes = e.get("writes", True)
+        if not isinstance(writes, bool):
+            # bool("false") is True: before, a quoted false loaded as a cluster that takes writes.
+            problems.append(f"cluster {cid}: writes must be true or false, without quotes, not {writes!r}")
+            continue
+        labels = {} if e.get("labels") is None else e["labels"]
+        if not isinstance(labels, Mapping) or not all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items()):
+            # GET /api/v1/clusters answers them as text (ClusterView.labels), and a selector compares them with text.
+            problems.append(f"cluster {cid}: labels must be a mapping of text to text, not {labels!r}: put a value such as "
+                            f"false or 1 in quotes")
             continue
         if (why := _not_built_problem(cid, e)) is not None:
             problems.append(f"cluster {cid}: {why}")
@@ -343,7 +404,8 @@ def load_policies(path: Path, allowed_environments: set[str],
         if size is not None and (why := _size_problem(size)):
             problems.append(f"cluster {cid}: simulatedCapacity {why}")
             continue
-        if (why := _placement_problem(e.get("placement") or {})) is not None:
+        placement = {} if e.get("placement") is None else e["placement"]
+        if (why := _placement_problem(placement)) is not None:
             problems.append(f"cluster {cid}: placement {why}")
             continue
         if e.get("delivery") is not None and e.get("delivery") not in DELIVERY_MODES:
@@ -361,11 +423,12 @@ def load_policies(path: Path, allowed_environments: set[str],
         try:
             tokens = token_defaults.override(e.get("clusterTokens", {}))
         except ValueError as exc:
-            raise ConfigError([f"clusters.yaml: {cid}.clusterTokens: {exc}"]) from exc
-        out[cid] = ClusterPolicy(cluster_id=cid, environment=env, gitops_path=f"clusters/{cid}",
-                                 writes=bool(e.get("writes", True)), delivery=e.get("delivery"), thanos_url=e.get("thanosUrl"),
-                                 labels=dict(e.get("labels") or {}), cluster_tokens=tokens,
-                                 placement=dict(e.get("placement") or {}), simulated_capacity=e.get("simulatedCapacity"))
+            problems.append(f"{cid}.clusterTokens: {exc}")       # named with the others, not instead of them
+            continue
+        out[cid] = ClusterPolicy(cluster_id=cid, environment=env, gitops_path=f"clusters/{cid}", writes=writes,
+                                 delivery=e.get("delivery"), thanos_url=e.get("thanosUrl"), labels=dict(labels),
+                                 cluster_tokens=tokens, placement=dict(placement),
+                                 simulated_capacity=e.get("simulatedCapacity"))
     if problems:
         raise ConfigError([f"clusters.yaml: {p}" for p in problems])
     return out
