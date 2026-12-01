@@ -204,13 +204,23 @@ class GiteaProvider(HostGitProvider):
         r = self._call("delete_branch", "DELETE", f"{self._repo()}/branches/{quote(branch)}", ok=(204, 404))
         return r.status_code in (204, 404)
 
+    def _list_pages(self, operation: str, resource: str, **filters: str) -> Iterator[dict[str, Any]]:
+        path = f"{self._repo()}/{resource}"
+        for page in count(1):
+            response = self._call(operation, "GET", path, params={**filters, "limit": 50, "page": page})
+            if response.status_code != 200:
+                raise GitUnavailable(f"{operation}: GET {path} page {page}: HTTP {response.status_code}")
+            yield from response.json()
+            if "next" not in response.links:
+                return
+
     def list_open(self, prefix: str) -> list[PrRef]:
-        r = self._call("find_pr", "GET", f"{self._repo()}/pulls", params={"state": "open", "limit": 50})
-        return [self._pr_ref(p) for p in r.json() if p["head"]["ref"].startswith(prefix)]
+        return [self._pr_ref(p) for p in self._list_pages("find_pr", "pulls", state="open")
+                if p["head"]["ref"].startswith(prefix)]
 
     def list_branches(self, prefix: str) -> dict[str, str]:
-        r = self._call("branches", "GET", f"{self._repo()}/branches", params={"limit": 50})
-        return {b["name"]: b["commit"]["id"] for b in r.json() if b["name"].startswith(prefix)}
+        return {b["name"]: b["commit"]["id"] for b in self._list_pages("branches", "branches")
+                if b["name"].startswith(prefix)}
 
     def branch_time(self, sha: str) -> int:
         from datetime import datetime

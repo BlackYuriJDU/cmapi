@@ -45,11 +45,11 @@ def refused(plugin: str, env: str) -> float:
 def test_without_the_file_each_built_in_plugin_is_mounted(world):
     client, _, _, _, _, keys = world
     spec = client.get("/openapi.json").json()
-    assert {t["name"] for t in spec["tags"]} == {"core", "requests", "admin", *ALL}
+    assert {t["name"] for t in spec["tags"]} == {"core", "requests", "operations", "admin", *ALL}
     listed = client.get("/api/v1/admin/plugins", headers=auth(keys, "ada", **ADMIN)).json()
     assert listed["configured"] is False and listed["instance"] == "nonprod"
     assert [(p["name"], p["core"], p["enabled"], p["disabledEnvironments"]) for p in listed["items"]] == [
-        ("admin", True, True, []), ("core", True, True, []), ("requests", True, True, []),
+        ("admin", True, True, []), ("core", True, True, []), ("operations", True, True, []), ("requests", True, True, []),
         ("adoption", False, True, []), ("capacity", False, True, []), ("directory", False, True, []), ("expiration", False, True, []), ("namespaces", False, True, []),
         ("policies", False, True, []), ("quotas", False, True, []),
         ("tiers", False, True, [])]
@@ -87,7 +87,7 @@ def test_a_plugin_that_is_not_enabled_has_no_route_no_tag_and_no_line_in_the_spe
 def test_an_empty_list_leaves_the_core_only(test_config, tmp_path, fresh_db, keys, monkeypatch):
     with build_world(config_with(test_config, tmp_path, {"enabled": []}), keys, monkeypatch) as (client, *_):
         spec = client.get("/openapi.json").json()
-        assert {t["name"] for t in spec["tags"]} == {"core", "requests", "admin"}
+        assert {t["name"] for t in spec["tags"]} == {"core", "requests", "operations", "admin"}
         assert client.get("/api/v1/me", headers=auth(keys, "ola", **OLA)).status_code == 200
         assert client.get("/api/v1/clusters/CRC/namespaces", headers=auth(keys, "ola", **OLA)).status_code == 404
 

@@ -1,0 +1,16 @@
+# docs/02, Worker jobs: "reconcile | After a restore, or on demand | Rebuilds open requests from bot PRs; auto-approval starts
+# paused". docs/01, "Database recovery": after a restore "the auto-approval kill switch starts paused, and a reconcile job
+# rebuilds requests already in Git (pr_open and later) from the bot's branches and PR bodies". This run pauses auto-approval,
+# finds each bot branch and pull request whose request the database does not hold, and stops at the rebuild, which is not
+# built yet: the report names each one to rebuild by hand.
+name: reconcile
+description: After a database restore, pause auto-approval and find the bot pull requests whose requests the database lacks.
+scope: instance
+# Pausing auto-approval is an admin's switch (approvals:pause, routers/admin.py): the starter holds it too.
+permissions: [approvals:pause]
+parameters: []
+retry: {limit: 3, backoff: 30s, factor: 2}
+steps:
+  - {name: pause-auto-approval}
+  - {name: find-unrecorded, after: [pause-auto-approval]}
+  - {name: rebuild-requests, after: [find-unrecorded]}

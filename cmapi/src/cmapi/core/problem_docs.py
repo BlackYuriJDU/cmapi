@@ -90,6 +90,7 @@ ACTIONS: dict[str, str] = {
     "plugin-disabled": "Ask the platform team. `plugins.yaml` turns this kind of write off for the environment.",
     "reserved-namespace": "Use a name that matches no reserved pattern.",
     "invalid-namespace-name": "Use a DNS-1123 label: lower-case letters, digits and `-`, at most 63 characters.",
+    "operation-template-unknown": "Use one of the templates that `templates` lists.",
     "no-change": "Do nothing. The object already has the values of the request.",
     "identity-incomplete": "Ask the identity team. The token does not have a claim that cmapi requires, for example `employee_id`.",
     "unknown-user": "Use the employee ID of an enabled user.",
@@ -119,6 +120,9 @@ ACTIONS: dict[str, str] = {
     "capacity-service-unavailable": "Try again later. The capacity service did not answer.",
     "git-unavailable": "Try again later. The Git host did not answer.",
     "validator-unavailable": "Try again later. The manifest validator did not start.",
+    "operations-engine-unavailable": "Ask the platform team to set integrations.yaml `operations.engine` to an engine this "
+                                     "build has (`builtin`), or to bring the configured engine back. Nothing was started; "
+                                     "the reads of the operations still answer.",
     "validator-busy": "Wait for the number of seconds in `Retry-After`, then send the request again. Nothing was done: every "
                       "slot of this pod for the policy check (kubeconform and Kyverno) was taken. The platform team can raise "
                       "the slots with the pod's memory (docs/18, \"The validator's slots\").",

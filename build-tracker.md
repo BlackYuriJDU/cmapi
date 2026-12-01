@@ -64,6 +64,7 @@ Each closes after its CRC proof and the owner's approval.
 | Capacity snapshots and safe placement, **migration 0012** | #21, #303 | PR #738: two reviewers ruled, main merged in, CI running |
 | docs/21: how cmapi reads Thanos, with every permission of the reader account and a figure | (#22) | PR #740: its citations need relocation after #738. Page: https://claude.ai/artifact/NJeNjAMqos6nGVgMFkBhpd |
 | Self-service adoption: supply the missing metadata at adoption, and add it later from the same screen | #739 | Being built. The owner's decision, 2026-11-26, is on #26 |
+| The built-in operations engine and the Operations API: tiers-rerender, rebuild-verify, reconcile, cluster-onboard; **migration 0013** (#26 criterion 3, first slice) | #26 | Draft PR. Not built: #761, #762, #763, #765; the Argo Workflows and Tekton adapters |
 
 **Backlog, batched:** #736 (adoption follow-ups B-1 to B-10) and #737 (placement follow-ups B1 to B7). The earlier list is in the handover.
 
@@ -462,8 +463,8 @@ needs 3, Wave 5 needs 2 to 4, and Waves 6 and 7 need 5.
 ### Not built, by area (`docs/08` section 4)
 
 - **Service:** config hot reload, most KPIs, metadata plugin, OpenTelemetry, route rate limits, the LDAP directory provider.
-- **Endpoints:** expirations, tiers, quota writes beyond the namespace PATCH, metadata, service accounts, grants, SCC grants, tokens, policies, cluster import, capacity and placement, adoption, reports, operations, admin reload.
-- **Worker jobs:** `expire_check`, `reservation_expiry`, `policy_report_sweep`, `import_clusters`, `reconcile`, `kpi_export`, `outbox_publish`, `operations`.
+- **Endpoints:** expirations, tiers, quota writes beyond the namespace PATCH, metadata, service accounts, grants, SCC grants, tokens, policies, cluster import, capacity and placement, adoption, reports, admin reload. (Operations: built on the built-in engine, #26.)
+- **Worker jobs:** `expire_check`, `reservation_expiry`, `policy_report_sweep`, `import_clusters`, `reconcile` (the operation is built, #26; its rebuild is #762), `kpi_export`, `outbox_publish`, `operations` (built on the built-in engine, #26).
 - **`cmapi-capacity`:** all of it.
 - **Portal:** every API call, sign-in, its Containerfile.
 - **CLI and SDK:** not started.

@@ -1,0 +1,997 @@
+diff --git a/cmapi/src/cmapi/core/approvals.py b/cmapi/src/cmapi/core/approvals.py
+--- a/cmapi/src/cmapi/core/approvals.py
++++ b/cmapi/src/cmapi/core/approvals.py
+@@ -17,7 +17,7 @@
+ """
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from fnmatch import fnmatchcase
+ from pathlib import Path
+ from typing import Any, Mapping
+@@ -168,6 +168,27 @@
+     # ---- decide
+     def decide(self, facts: Mapping[str, Any], *, paused: bool = False,
+                team_auto_today: int = 0) -> Requirement:
++        """The approvals a request needs. A delegated request (an operation's step: sent by svc-cmapi-workflows for the
++        person who started the run) is decided twice: as sent, and as the starter's own request (`starterApprovalFacts`
++        replace the facts about the sender). It must satisfy both, so delegation never lowers what the starter's own request
++        needs (RFC 8693, section 1.1: the delegate acts with rights the starter delegated, no more), and a rule about the
++        workflow client or about automated requests still adds its approvers."""
++        req = self._requirement(facts, paused, team_auto_today)
++        if "starterApprovalFacts" not in facts:
++            return req
++        direct = self._requirement({**facts, **facts["starterApprovalFacts"]}, paused, team_auto_today)
++        if direct.approved_at_plan:
++            return req                    # the starter's own request needs nobody: what the sender's needs is the answer
++        if req.approved_at_plan:
++            return replace(direct, reasons=(*direct.reasons, "delegated change requires the starter's approvals"))
++        # Both need approvers: every slot of each. In a group that both name, the larger count covers both.
++        slots = {slot.group: slot for slot in req.slots}
++        for slot in direct.slots:
++            if slot.group not in slots or slot.count > slots[slot.group].count:
++                slots[slot.group] = slot
++        return replace(direct, slots=tuple(slots.values()), reasons=tuple(dict.fromkeys((*direct.reasons, *req.reasons))))
++
++    def _requirement(self, facts: Mapping[str, Any], paused: bool, team_auto_today: int) -> Requirement:
+         env = facts["environment"]
+         if env not in self.environments:     # Pipeline._decide refuses first, with the serving instance's URLs (#671)
+             raise Problem.unprocessable("environment-not-served", f"No approval rules for {env}")
+diff --git a/cmapi/src/cmapi/core/git/gitea.py b/cmapi/src/cmapi/core/git/gitea.py
+--- a/cmapi/src/cmapi/core/git/gitea.py
++++ b/cmapi/src/cmapi/core/git/gitea.py
+@@ -204,13 +204,23 @@
+         r = self._call("delete_branch", "DELETE", f"{self._repo()}/branches/{quote(branch)}", ok=(204, 404))
+         return r.status_code in (204, 404)
+ 
++    def _list_pages(self, operation: str, resource: str, **filters: str) -> Iterator[dict[str, Any]]:
++        path = f"{self._repo()}/{resource}"
++        for page in count(1):
++            response = self._call(operation, "GET", path, params={**filters, "limit": 50, "page": page})
++            if response.status_code != 200:
++                raise GitUnavailable(f"{operation}: GET {path} page {page}: HTTP {response.status_code}")
++            yield from response.json()
++            if "next" not in response.links:
++                return
++
+     def list_open(self, prefix: str) -> list[PrRef]:
+-        r = self._call("find_pr", "GET", f"{self._repo()}/pulls", params={"state": "open", "limit": 50})
+-        return [self._pr_ref(p) for p in r.json() if p["head"]["ref"].startswith(prefix)]
++        return [self._pr_ref(p) for p in self._list_pages("find_pr", "pulls", state="open")
++                if p["head"]["ref"].startswith(prefix)]
+ 
+     def list_branches(self, prefix: str) -> dict[str, str]:
+-        r = self._call("branches", "GET", f"{self._repo()}/branches", params={"limit": 50})
+-        return {b["name"]: b["commit"]["id"] for b in r.json() if b["name"].startswith(prefix)}
++        return {b["name"]: b["commit"]["id"] for b in self._list_pages("branches", "branches")
++                if b["name"].startswith(prefix)}
+ 
+     def branch_time(self, sha: str) -> int:
+         from datetime import datetime
+diff --git a/cmapi/src/cmapi/core/operations.py b/cmapi/src/cmapi/core/operations.py
+--- a/cmapi/src/cmapi/core/operations.py
++++ b/cmapi/src/cmapi/core/operations.py
+@@ -24,7 +24,7 @@
+ - Runs start only through cmapi, which records an operations row: `Operations.start`, from POST /api/v1/operations.
+ - No pause nodes: a step that needs approval opens a request and polls it (StepResult.wait).
+ - Steps act as svc-cmapi-workflows, and every request they open records that client and the person who started the run
+-  (`StepContext.actor`, `StepContext.requester`).
++  (`StepContext.actor`, `StepContext.starter`; `Pipeline.plan_namespace(starter, ..., submitted_by=actor)`).
+ 
+ The design decisions, with their sources: docs/reviews/2026-12-01-issue-26-operations/design.md.
+ """
+@@ -45,7 +45,6 @@
+ from cmapi.core.db.models import JobRow, OperationRow, OperationStepRow
+ from cmapi.core.db.repo import JobRepo, utcnow
+ from cmapi.core.errors import Problem
+-from cmapi.core.identity.checks import Requester
+ from cmapi.core.identity.claims import Identity
+ from cmapi.core.observability import OPERATION_RUNS, log
+ 
+@@ -365,8 +364,11 @@
+     rows within the caps, and end a run that has nothing left in flight."""
+     lock_engine(s)
+     s.flush()
++    # populate_existing: a step's job loaded its run before the step ran, and a cancel may have committed since. Without it
++    # the ORM keeps the row it holds, and this pass would start the next step, or end the run Succeeded, of a cancelled run.
+     runs = list(s.scalars(select(OperationRow).where(OperationRow.finished_at.is_(None))
+-                          .order_by(OperationRow.started_at, OperationRow.operation_id).with_for_update()))
++                          .order_by(OperationRow.started_at, OperationRow.operation_id).with_for_update()
++                          .execution_options(populate_existing=True)))
+     for op in runs:
+         template = engine.templates.get(op.template)
+         if template is None:
+@@ -482,13 +484,14 @@
+         phase = "Failed"           # a step failed, so the steps after it never ran
+     else:
+         phase = "Succeeded"
+-    _finish(s, op, phase, None)
++    _finish(s, op, phase, None, template)
+ 
+ 
+-def _finish(s: Session, op: OperationRow, phase: str, error: str | None) -> None:
++def _finish(s: Session, op: OperationRow, phase: str, error: str | None,
++            template: OperationTemplate | None = None) -> None:
+     now = utcnow()
+     op.phase, op.finished_at, op.updated_at = phase, now, now
+-    op.report = build_report(op, _rows(s, op.operation_id), error)
++    op.report = build_report(_rows(s, op.operation_id), error, template)
+     log.info("operation_finished", operation_id=op.operation_id, template=op.template, phase=phase)
+     OPERATION_RUNS.labels(op.template, op.engine, phase).inc()
+ 
+@@ -505,10 +508,11 @@
+         row.last_error = error[:2000]
+ 
+ 
+-def build_report(op: OperationRow, rows: list[OperationStepRow], error: str | None) -> dict[str, Any]:
++def build_report(rows: list[OperationStepRow], error: str | None, template: OperationTemplate | None) -> dict[str, Any]:
+     """What the run did, by step: how many rows ended in each phase, and each item that did not succeed with why."""
+     steps: dict[str, dict[str, Any]] = {}
+-    for r in sorted(rows, key=lambda r: (r.started_at or op.started_at, r.step, r.item)):
++    order = {step.name: i for i, step in enumerate(template.steps)} if template else {}
++    for r in sorted(rows, key=lambda r: (order.get(r.step, len(order)), r.step, r.item)):
+         st = steps.setdefault(r.step, {"step": r.step, "phases": {}, "items": []})
+         st["phases"][r.phase] = st["phases"].get(r.phase, 0) + 1
+         # An item that did not succeed, and one that succeeded with something to read (rebuild-verify's drift).
+@@ -604,15 +608,14 @@
+                         roles=st.roles)
+ 
+     @property
+-    def requester(self) -> Requester:
+-        """The person who started the run, sent by svc-cmapi-workflows: both are recorded (docs/02, rule 4), and the ledger
+-        refuses the starter as an approver (docs/01, "Approval of record")."""
+-        return Requester(person=self.starter, caller=self.actor, automated=True)
+-
+-    @property
+     def key(self) -> str:
+         """The Idempotency-Key of the request this row opens: one per row, so a step that runs again finds its request."""
+-        return f"{self.operation.operation_id}/{self.row.step}/{self.row.item}"
++        raw = f"{self.operation.operation_id}/{self.row.step}/{self.row.item}"
++        # change_requests.idempotency_key holds 100 characters, and a cluster ID and a namespace are up to 63 each. A key that
++        # fits stays readable; a longer one is its hash, which is as stable and as distinct.
++        if len(raw) <= 100:
++            return raw
++        return "op-step:" + hashlib.sha256(raw.encode()).hexdigest()
+ 
+ 
+ def starter_identity(record: Mapping[str, Any]) -> Identity:
+@@ -657,6 +660,14 @@
+     job_transaction = s.get_transaction()
+     try:
+         with s.begin_nested():                          # a step that raises leaves nothing it wrote
++            # The run acts, and is read, where its start was authorized (operations.environments; design.md, D9). A cluster
++            # that clusters.yaml moved to another environment since is refused: its report would be read under the old one.
++            cluster = row.cluster_id or op.parameters.get("cluster-id")
++            if cluster and op.environments is not None:
++                current = ctx.registry.clusters.get(cluster)
++                if current is None or current.environment not in op.environments:
++                    raise StepRefused(f"{cluster} is not in the environments this run was started for "
++                                      f"({', '.join(op.environments)}): start it again")
+             if step.not_built:
+                 raise StepRefused(f"{row.step} is not built yet ({step.not_built}); the steps before it ran")
+             result = STEPS[(template.name, row.step)](sc)
+diff --git a/cmapi/src/cmapi/core/pipeline.py b/cmapi/src/cmapi/core/pipeline.py
+--- a/cmapi/src/cmapi/core/pipeline.py
++++ b/cmapi/src/cmapi/core/pipeline.py
+@@ -271,18 +271,20 @@
+ 
+     # ---- plan a create or update
+     def plan_namespace(self, who: Identity, cluster_id: str, body: Mapping[str, Any], *, action: str,
+-                       if_match: str | None = None, reason: str | None = None, requester: Requester | None = None) -> Plan:
+-        """`requester`: who the request is for, when the caller already knows it (an operation's step: the person who started
+-        the run, sent by svc-cmapi-workflows, docs/02 rule 4). Otherwise it is resolved from `who` and `onBehalfOf`."""
++                       if_match: str | None = None, reason: str | None = None, submitted_by: Identity | None = None) -> Plan:
++        """`submitted_by`: the client that sends the request for `who`, when it is not `who` (an operation's step: `who` is
++        the person who started the run and `submitted_by` is svc-cmapi-workflows, docs/02 rule 4). `who` is checked as on
++        their own request: the permission, the identity rules (requester_for) and the approval rules. The approval rules
++        are also decided for the sender, and the request must satisfy both (ApprovalRules.decide; design.md, D3)."""
+         try:
+             return self._plan_namespace(who, cluster_id, body, action=action, if_match=if_match, reason=reason,
+-                                        requester=requester)
++                                        submitted_by=submitted_by)
+         except Problem as exc:
+             count_refusal(exc)
+             raise
+ 
+     def _plan_namespace(self, who: Identity, cluster_id: str, body: Mapping[str, Any], *, action: str,
+-                        if_match: str | None = None, reason: str | None = None, requester: Requester | None = None) -> Plan:
++                        if_match: str | None = None, reason: str | None = None, submitted_by: Identity | None = None) -> Plan:
+         st = self.registry.writable(cluster_id)
+         env = st.policy.environment
+         self.check_env_served(env)
+@@ -293,7 +295,8 @@
+         if action == "create":
+             check_name(ns, self.reserved)
+             check_not_unmanaged(ns, cache.namespace(ns))
+-        requester = requester or self.requester_for(who, body.get("onBehalfOf"))
++        direct = self.requester_for(who, body.get("onBehalfOf"))
++        requester = Requester(direct.person, submitted_by, automated=True) if submitted_by else direct
+         if action == "create":
+             # The label is only written at create; refuse here, not as a 422 from the API server at apply. The refusal is
+             # explicit: a ValueError that escapes a route is the service's fault, 500 internal-error (#648).
+@@ -436,8 +439,10 @@
+         if action != "create":
+             metadata_diff = self.cfg.metadata.metadata_diff(metadata_of(prev_ns), metadata_of(namespace_doc(files)), sent)
+             findings = [*findings, *self._environment_moved(cluster_id, ns, prev_ns, env)]
+-        if action == "update" and reason is None:
+-            # A PATCH, whose body can add a key: the expiry calls (reason expiration:...) cannot, so they get no finding.
++        if action == "update" and (reason is None or submitted_by is not None):
++            # A PATCH, whose body can add a key: the expiry calls (reason expiration:...) cannot, so they get no finding. An
++            # operation's request is decided as its starter's own PATCH would be, so it carries the finding, and the warning
++            # keeps auto-approval from applying to it as it does to the PATCH.
+             findings = [*findings, *self._held_key_findings(cluster_id, sources, labels, anns)]
+         # Every change is sized from the quota that Git holds and the cluster enforces, never from the catalog (#710). A
+         # namespace rendered from an older catalog is tier-outdated, and the change that renders it again is "an ordinary
+@@ -488,6 +493,13 @@
+         # tier gives). It does not depend on the beyond-tier keys: a change to a tier with a higher value raises it too.
+         exposure_base = hard if quotas_held else resolved.quota if action == "create" else old_hard
+         raised = exposure_raised(exposure_base, hard)
++        if submitted_by:
++            # What the rules read about the sender, as the starter's own request would say it: decided beside the facts of
++            # the request as sent, which name the workflow client (ApprovalRules.decide). Stored with the plan, so the
++            # decision that submit takes again is the same one.
++            facts["starterApprovalFacts"] = {"automated": direct.automated, "requesterClient": facts["requesterClient"],
++                                             "reason": None}
++            facts["requesterClient"] = submitted_by.client_id
+         facts.update({"beyondTier": bool(beyond), "beyondTierKeys": sorted(beyond), "networkExposure": bool(raised)})
+         requirement = self._decide(facts)
+         beyond_view = self.beyond_view(facts, beyond)
+diff --git a/cmapi/src/cmapi/ops/__init__.py b/cmapi/src/cmapi/ops/__init__.py
+--- a/cmapi/src/cmapi/ops/__init__.py
++++ b/cmapi/src/cmapi/ops/__init__.py
+@@ -127,9 +127,9 @@
+     files, _ = ctx.pipeline.read_folder(cid, ns)
+     from cmapi.core.pipeline import folder_etag
+     try:
+-        plan = ctx.pipeline.plan_namespace(sc.actor, cid, {"namespace": ns}, action="update",
++        plan = ctx.pipeline.plan_namespace(sc.starter, cid, {"namespace": ns}, action="update",
+                                            if_match=f'"{folder_etag(files)}"', reason=RERENDER_REASON,
+-                                           requester=sc.requester)
++                                           submitted_by=sc.actor)
+     except Problem as exc:
+         if exc.code == "no-change":
+             return StepResult.skipped("Git already holds it rendered from the current catalog", outcome="current")
+diff --git a/cmapi/src/cmapi/routers/operations.py b/cmapi/src/cmapi/routers/operations.py
+--- a/cmapi/src/cmapi/routers/operations.py
++++ b/cmapi/src/cmapi/routers/operations.py
+@@ -211,7 +211,7 @@
+               problems=["operation-template-unknown", "validation-failed", "environment-forbidden", "environment-not-served",
+                         "cluster-not-found", "policy-violation", "idempotency-key-required",
+                         "idempotency-replay", "operations-engine-unavailable"])
+-def start(body: OperationStart, key: str = Depends(start_key), who: Identity = Depends(require(PERMISSION)),
++def start(body: OperationStart, who: Identity = Depends(require(PERMISSION)), key: str = Depends(start_key),
+           c: AppContext = Depends(ctx)) -> dict:
+     """Starts a run of a template on the engine that integrations.yaml names. The answer comes before any step runs; read
+     `GET /api/v1/operations/{id}` for its progress. A step that changes a namespace opens an ordinary request, which the
+@@ -220,22 +220,30 @@
+     from cmapi.ops import START_CHECKS
+ 
+     c.operations.check_available()
+-    template = c.operations.template(body.template)
+-    params = template.validate(body.parameters)
+-    environments = _environments(c, template, params)
+-    for permission in (PERMISSION, *template.permissions):
+-        _require(c, who, permission, environments)
+-    if template.name in START_CHECKS:
+-        START_CHECKS[template.name](c, params)
+     sent = fingerprint({"template": body.template, "parameters": body.parameters})
+     with c.db.session() as s:
++        # The engine's lock before the key is read: of two starts with one key at the same moment, the second waits here and
++        # then finds the first one's run. Without it both miss the key, and the second insert breaks uq_op_idempotency (500).
++        lock_engine(s)
+         held = s.scalars(select(OperationRow).where(OperationRow.started_by_sub == who.sub,
+                                                     OperationRow.idempotency_key == key)).first()
+         if held is not None:
++            # A replay is a read of the run it started: checked where that run acts, as GET is, before the run or its ID
++            # is returned. The caller's grant may be narrower now than when it started the run (design.md, D13).
++            _require(c, who, PERMISSION, held.environments)
+             if held.idempotency_fingerprint != sent:
+                 raise Problem.conflict("idempotency-replay", "Idempotency-Key was used for a different operation",
+                                        operationId=held.operation_id)
++            for permission in c.operations.template(held.template).permissions:
++                _require(c, who, permission, held.environments)
+             return _full(c, s, held)
++        template = c.operations.template(body.template)
++        params = template.validate(body.parameters)
++        environments = _environments(c, template, params)
++        for permission in (PERMISSION, *template.permissions):
++            _require(c, who, permission, environments)
++        if template.name in START_CHECKS:
++            START_CHECKS[template.name](c, params)
+         op_id = new_operation_id()
+         row = OperationRow(operation_id=op_id, template=template.name, parameters=params, engine=c.operations.engine.name,
+                            run_name=op_id, phase="Pending", environments=environments, started_by_sub=who.sub,
+diff --git a/cmapi/tests/service/test_api_standard.py b/cmapi/tests/service/test_api_standard.py
+--- a/cmapi/tests/service/test_api_standard.py
++++ b/cmapi/tests/service/test_api_standard.py
+@@ -44,7 +44,7 @@
+ SCALARS = ("string", "integer", "number", "boolean")
+ # S1: a summary starts with what the caller does. A new kind of operation adds its verb here.
+ VERBS = {"Adopt", "Approve", "Cancel", "Change", "Confirm", "Create", "Delete", "Export", "Extend", "Get", "Give", "List", "Pause",
+-         "Place", "Probe", "Reject", "Remove", "Resume", "Retry", "Revert", "Run", "Search"}         # Place, Run: #21
++         "Place", "Probe", "Reject", "Remove", "Resume", "Retry", "Revert", "Run", "Search", "Start"}         # Place, Run: #21
+ # S3: the operations that need a token and no permission (GET /me is how a caller finds out what it may do).
+ TOKEN_ONLY = {("get", "/api/v1/me")}
+ # S7: the reads that answer 304 to a matching If-None-Match (routers/me.py, plugins/capacity/router.py).
+diff --git a/cmapi/tests/service/test_operations_26.py b/cmapi/tests/service/test_operations_26.py
+--- a/cmapi/tests/service/test_operations_26.py
++++ b/cmapi/tests/service/test_operations_26.py
+@@ -490,3 +490,34 @@
+         assert conn.execute("SELECT to_regclass('capacity_snapshots')").fetchone() != (None,)
+         run("head")
+         assert conn.execute("SELECT count(*) FROM operations").fetchone() == (0,)
++
++
++def test_cancel_during_step_suppresses_its_successor(world, monkeypatch):
++    """Two DB sessions. Cancel commits while the worker holds the step row and has already read the run."""
++    from concurrent.futures import ThreadPoolExecutor
++    from threading import Event
++
++    from cmapi.core.operations import StepResult
++    from cmapi.ops import STEPS
++
++    client, ctx, _, _, _, keys = world
++    op_id = start(world, "rebuild-verify", {"cluster-id": "CRC"}).json()["operationId"]
++    entered, resume = Event(), Event()
++
++    def hold_first_step(sc):
++        entered.set()
++        assert resume.wait(10)
++        return StepResult.done(items=[])
++
++    monkeypatch.setitem(STEPS, ("rebuild-verify", "list-folders"), hold_first_step)
++    with ThreadPoolExecutor(max_workers=1) as pool:
++        worker = pool.submit(run_jobs, ctx, 1)
++        try:
++            assert entered.wait(10)
++            cancelled = client.post(f"{URL}/{op_id}:cancel", headers=auth(keys, "opal", **OPAL))
++            assert cancelled.status_code == 200, cancelled.text
++        finally:
++            resume.set()
++        assert worker.result(timeout=10) == ["operation_step"]
++    view = get(world, op_id)
++    assert view["phase"] == "Stopped" and [row["step"] for row in view["steps"]] == ["list-folders"]
+diff --git a/cmapi/tests/service/test_operations_review_774.py b/cmapi/tests/service/test_operations_review_774.py
+new file mode 100644
+--- /dev/null
++++ b/cmapi/tests/service/test_operations_review_774.py
+@@ -0,0 +1,357 @@
++"""Focused operation regressions of the review of PR #774 (reviewer 1, then reviewer 2). The engine tests exercise the ORM
++identity map on SQLite and stub only scheduler I/O; the tests that take `world` or build_world run on PostgreSQL."""
++from contextlib import nullcontext
++from datetime import timedelta
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++from sqlalchemy import JSON, MetaData, create_engine, select, update
++from sqlalchemy.dialects.postgresql import JSONB
++from sqlalchemy.orm import Session
++
++from cmapi import ops
++from cmapi.core import operations as engine
++from cmapi.core.approvals import ApprovalRules
++from cmapi.core.authz import RolePolicy
++from cmapi.core.db.models import ChangeRequestRow, JobRow, OperationRow, OperationStepRow
++from cmapi.core.db.repo import fingerprint, utcnow
++from cmapi.core.errors import Problem
++from cmapi.core.identity.claims import Identity
++from cmapi.core.pipeline import folder_etag
++from cmapi.core.ports import CapacityResult
++from cmapi.routers import operations as api
++from conftest import build_world
++from test_flow import NS, OPAL, auth
++
++STARTER = Identity("sub-opal", "opal", "user", "portal", employee_id="123", roles=frozenset(OPAL["roles"]))
++
++
++@pytest.fixture
++def runtime(monkeypatch):
++    db = create_engine("sqlite://")
++    schema = MetaData()
++    for model in (OperationRow, OperationStepRow):
++        table = model.__table__.to_metadata(schema)
++        for col in table.columns:
++            if isinstance(col.type, JSONB):
++                col.type = JSON()
++    schema.create_all(db)
++    monkeypatch.setattr(engine, "lock_engine", lambda session: None)
++    ctx = SimpleNamespace(operations=engine.Operations.from_integrations({"operations": {"builtin": {"maxConcurrentSteps": 1}}}),
++                          registry=SimpleNamespace(clusters={"CRC": SimpleNamespace(environment="dev")}))
++    with Session(db) as session:
++        yield session, ctx
++    db.dispose()
++
++
++def run_row(op_id="op-one", template="rebuild-verify"):
++    return OperationRow(operation_id=op_id, run_name=op_id, template=template, engine="builtin", phase="Running",
++                        environments=["dev"], parameters={"cluster-id": "CRC", "parallelism": 2},
++                        started_by_sub=STARTER.sub, started_by=STARTER.record())
++
++
++def step_row(op_id, step, phase, item=""):
++    return OperationStepRow(operation_id=op_id, step=step, phase=phase, item=item, cluster_id="", attempts=0,
++                            finished_at=utcnow() if phase == "Succeeded" else None)
++
++
++def job_for(row):
++    return JobRow(kind=engine.STEP_JOB, payload={"operationId": row.operation_id, "step": row.step, "item": row.item})
++
++
++def test_advance_observes_a_cancel_recorded_after_worker_loaded_run(runtime):
++    session, ctx = runtime
++    run = run_row()
++    session.add_all([run, step_row(run.operation_id, "list-folders", "Succeeded")])
++    session.commit()
++    session.refresh(run)  # the worker loaded every column before entering its step function
++    # Database state of the cancel transaction at the instant the worker acquires the lock.
++    session.execute(update(OperationRow).values(cancel_requested_at=utcnow(), cancel_requested_by="opal")
++                    .execution_options(synchronize_session=False))
++    assert run.cancel_requested_at is None
++    engine.advance(session, ctx.operations.builtin)
++    assert run.phase == "Stopped"
++    assert list(session.scalars(select(OperationStepRow.step))) == ["list-folders"]
++
++
++def test_worker_holds_cluster_steps_to_recorded_scope(runtime, monkeypatch):
++    session, ctx = runtime
++    run = run_row()
++    row = step_row(run.operation_id, "list-folders", "Running")
++    session.add_all([run, row])
++    session.flush()
++    ctx.registry.clusters["CRC"].environment = "rnd"
++    handler = Mock(return_value=engine.StepResult.done(items=[]))
++    monkeypatch.setitem(ops.STEPS, (run.template, row.step), handler)
++    engine.run_step(ctx, session, job_for(row))
++    handler.assert_not_called()
++    assert row.phase == "Failed" and run.phase == "Failed"
++
++
++def test_cancel_report_preserves_template_order_for_unstarted_items(runtime):
++    session, ctx = runtime
++    run = run_row()
++    first = step_row(run.operation_id, "list-folders", "Succeeded")
++    pending = step_row(run.operation_id, "verify-namespace", "Pending", "example")
++    run.started_at = utcnow() - timedelta(minutes=2)
++    first.started_at = run.started_at + timedelta(seconds=1)
++    run.cancel_requested_at, run.cancel_requested_by = utcnow(), "opal"
++    session.add_all([run, first, pending])
++    engine.advance(session, ctx.operations.builtin)
++    assert [entry["step"] for entry in run.report["steps"]] == ["list-folders", "verify-namespace"]
++
++
++def test_step_keys_fit_the_request_column_and_preserve_existing_short_keys():
++    op = run_row("op-20261201-01234567")
++    row = step_row(op.operation_id, "rerender-namespace", "Pending", "CRC/example")
++    sc = engine.StepContext(None, None, op, None, row)
++    assert sc.key == f"{op.operation_id}/{row.step}/{row.item}"
++    row.item = "c" * 63 + "/" + "n" * 63
++    original = sc.key
++    assert len(original) <= ChangeRequestRow.idempotency_key.type.length
++    assert original == sc.key
++    row.item = row.item[:-1] + "x"
++    assert sc.key != original
++
++
++def replay_context(held, monkeypatch):
++    session = Mock()
++    ctx = SimpleNamespace(db=SimpleNamespace(session=lambda: nullcontext(session)),
++                          operations=engine.Operations.from_integrations({}), cfg=SimpleNamespace(roles=RolePolicy()),
++                          registry=SimpleNamespace(clusters={"CRC": SimpleNamespace(environment="dev")}, get=Mock()))
++    monkeypatch.setattr(api, "_full", lambda c, s, row: row)
++    session.scalars.return_value.first.return_value = held
++    return session, ctx
++
++
++def replay_input():
++    body = api.OperationStart(template="rebuild-verify", parameters={"cluster-id": "CRC"})
++    held = run_row()
++    held.idempotency_fingerprint = fingerprint(body.model_dump())
++    return body, held
++
++
++def test_start_reads_the_key_after_acquiring_the_scheduler_lock(monkeypatch):
++    body, held = replay_input()
++    session, ctx = replay_context(held, monkeypatch)
++    locked = Mock()
++    monkeypatch.setattr(api, "lock_engine", locked)
++
++    def lookup(query):
++        locked.assert_called_once_with(session)
++        return SimpleNamespace(first=lambda: held)
++    session.scalars.side_effect = lookup
++    assert api.start(body, key="key", who=STARTER, c=ctx) is held
++
++
++def test_replay_uses_the_stored_visibility_scope(monkeypatch):
++    body, held = replay_input()
++    held.environments = None
++    _, ctx = replay_context(held, monkeypatch)
++    monkeypatch.setattr(api, "lock_engine", lambda session: None)
++    ctx.cfg.roles = RolePolicy({"roles": {"cmapi-operator": {"environments": ["dev"]}}})
++    with pytest.raises(Problem) as denied:
++        api.start(body, key="key", who=STARTER, c=ctx)
++    assert denied.value.status == 403
++
++
++def test_start_checks_permission_before_the_key(test_config, keys, monkeypatch):
++    with build_world(test_config, keys, monkeypatch) as (client, *_):
++        response = client.post("/api/v1/operations", json={"template": "reconcile"},
++                               headers={"Authorization": "Bearer " + keys.token("viewer", roles=["cmapi-viewer"])})
++        assert response.status_code == 403
++
++
++@pytest.mark.parametrize("employee, expected", [(None, "identity-incomplete"), ("123", "approval")])
++def test_delegated_plan_preserves_starter_checks(employee, expected, test_config, keys, monkeypatch):
++    from dataclasses import replace
++    import yaml
++
++    with build_world(test_config, keys, monkeypatch) as (_, ctx, git, *_):
++        monkeypatch.setattr(ctx.pipeline, "auto_paused", lambda session: False)
++        monkeypatch.setattr(ctx.pipeline.capacity, "check", lambda *args, **kwargs: CapacityResult("fits", True, None, {}))
++        files = ctx.pipeline.plan_namespace(STARTER, "CRC", NS, action="create").files
++        path = next(p for p in files if yaml.safe_load(files[p])["kind"] == "ResourceQuota")
++        quota = yaml.safe_load(files[path])
++        quota["spec"]["hard"]["requests.cpu"] = "6"
++        files[path] = yaml.safe_dump(quota)
++        git.branches["main"].update(files)
++        raw = {"environments": {"dev": {"required": 1}}, "autoApproval": {"enabled": True, "policies": [
++            {"name": "client-policy", "requester": {"clients": [engine.WORKFLOWS_CLIENT]}}]}}
++        monkeypatch.setattr(ctx.cfg, "approvals", ApprovalRules(raw))
++        run = run_row(template="tiers-rerender")
++        run.started_by = {**replace(STARTER, employee_id=employee).record(), "roles": list(STARTER.roles)}
++        run.parameters = {"tier": "small", "environments": ["dev"]}
++        row = step_row(run.operation_id, "rerender-namespace", "Running", "CRC/payments-dev")
++        row.inputs = {"clusterId": "CRC", "namespace": NS["namespace"]}
++        sc = engine.StepContext(ctx, Mock(), run, None, row)
++        repo = Mock()
++        repo.open_for.return_value = repo.by_idempotency.return_value = None
++        monkeypatch.setattr(ops, "RequestRepo", lambda session: repo)
++        submit = Mock(return_value=SimpleNamespace(request_id="req-example", status="pending_approval"))
++        monkeypatch.setattr(ctx.pipeline, "submit", submit)
++        if expected == "identity-incomplete":
++            with pytest.raises(Problem) as refused:
++                ops.rerender_namespace(sc)
++            assert refused.value.code == expected
++            submit.assert_not_called()
++        else:
++            ops.rerender_namespace(sc)
++            actor, plan = submit.call_args.args[:2]
++            assert actor.client_id == engine.WORKFLOWS_CLIENT and plan.requester.sub == STARTER.sub
++            assert plan.requester.record()["submittedByClient"] == actor.client_id
++            for decision in (plan.requirement, ctx.pipeline._decide(plan.facts, team_auto_today=1)):
++                assert decision.auto is None and decision.total == 1
++
++
++def test_cancel_takes_the_engine_lock_before_locking_the_run(runtime, monkeypatch):
++    session, ctx = runtime
++    ctx.db = SimpleNamespace(session=lambda: nullcontext(session))
++    ctx.cfg = SimpleNamespace(roles=RolePolicy())
++    run = run_row()
++    session.add_all([run, step_row(run.operation_id, "list-folders", "Running")])
++    session.flush()
++    locks = []
++    monkeypatch.setattr(api, "lock_engine", lambda s: locks.append("engine"))
++    get_row = api._get
++
++    def observe_get(s, operation_id, *, lock=False):
++        if lock:
++            locks.append("row")
++        return get_row(s, operation_id, lock=lock)
++    monkeypatch.setattr(api, "_get", observe_get)
++    monkeypatch.setattr(api, "AuditRepo", Mock())
++    view = api.cancel(run.operation_id, who=STARTER, c=ctx)
++    assert view["cancelRequestedBy"] == STARTER.username
++    assert locks == ["engine", "row"]
++
++
++def test_unavailable_engine_and_unknown_template_remain_distinct(monkeypatch):
++    _, ctx = replay_context(None, monkeypatch)
++    monkeypatch.setattr(api, "lock_engine", lambda s: None)
++    body = api.OperationStart(template="missing")
++    for backend, status, code in (("builtin", 422, "operation-template-unknown"),
++                                  ("tekton", 503, "operations-engine-unavailable")):
++        ctx.operations = engine.Operations.from_integrations({"operations": {"engine": backend}})
++        with pytest.raises(Problem) as refused:
++            api.start(body, key="unused", who=STARTER, c=ctx)
++        assert (refused.value.status, refused.value.code) == (status, code)
++
++
++def test_reconcile_reads_later_gitea_result_pages(monkeypatch):
++    import httpx
++    from cmapi.core.git.gitea import GiteaProvider
++
++    git = GiteaProvider("https://example.test", "org/repo", "")
++    name = "cmapi/CRC/req-later"
++
++    def page(operation, method, path, *, params):
++        number = params.get("page", 1)
++        branch = "main" if number == 1 else name
++        row = ({"name": branch, "commit": {"id": "sha"}} if path.endswith("/branches") else
++               {"number": 5, "head": {"ref": branch, "sha": "sha"}})
++        return httpx.Response(200, headers={"Link": '</more>; rel="next"'} if number == 1 else {}, json=[row])
++
++    monkeypatch.setattr(git, "_call", page)
++    try:
++        assert git.list_branches("cmapi/CRC/") == {name: "sha"}
++        assert [pr.branch for pr in git.list_open("cmapi/CRC/")] == [name]
++    finally:
++        git._client.close()
++
++
++# --------------------------------------------------------------------------- reviewer 2
++
++
++def test_two_starts_with_one_key_at_once_start_one_run(world):
++    """Finding 7 on PostgreSQL. This connection holds the engine's lock while both POSTs arrive, so neither has read the key
++    when the other writes it. Released, one starts the run and the other answers with it; before, the second insert broke
++    uq_op_idempotency and the caller got a 500."""
++    import time
++    from concurrent.futures import ThreadPoolExecutor
++    from sqlalchemy import text
++
++    client, ctx, *_, keys = world
++    headers = {**auth(keys, "opal", **OPAL), "Idempotency-Key": "one-key-twice"}
++    body = {"template": "rebuild-verify", "parameters": {"cluster-id": "CRC"}}
++    with ctx.db.engine.connect() as holder, ThreadPoolExecutor(max_workers=2) as pool:
++        holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": engine._ENGINE_LOCK})
++        try:
++            posts = [pool.submit(client.post, "/api/v1/operations", json=body, headers=headers) for _ in range(2)]
++            time.sleep(1.5)                           # both are waiting: on the lock, or (before) one on the other's insert
++        finally:
++            holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": engine._ENGINE_LOCK})
++        answers = [post.result(timeout=30) for post in posts]
++    assert [a.status_code for a in answers] == [202, 202], [a.text for a in answers]
++    assert answers[0].json()["operationId"] == answers[1].json()["operationId"]
++    with ctx.db.session() as session:
++        assert len(list(session.scalars(select(OperationRow)))) == 1
++
++
++WORKFLOW_FACTS = {"plugin": "namespaces", "action": "update", "environment": "dev", "namespace": "payments-dev",
++                  "tier": "small", "capacity": "fits", "capacityFresh": True, "automated": True,
++                  "requesterClient": engine.WORKFLOWS_CLIENT, "reason": ops.RERENDER_REASON,
++                  "starterApprovalFacts": {"automated": False, "requesterClient": None, "reason": None}}
++SENT_BY_WORKFLOWS = f'requesterClient == "{engine.WORKFLOWS_CLIENT}"'
++
++
++@pytest.mark.parametrize("rules, auto, slots", [
++    # A policy for the workflow client alone: the starter's own request needs one approver, so the delegated one does.
++    ({"autoApproval": {"enabled": True, "policies": [{"name": "workflows", "requester": {"clients": [engine.WORKFLOWS_CLIENT]}}]}},
++     None, {"approver-platform": 1}),
++    # A policy that reads the operation's reason, which a person's request never has: the same.
++    ({"autoApproval": {"enabled": True, "policies": [{"name": "rerenders", "match": {"reason": ops.RERENDER_REASON}}]}},
++     None, {"approver-platform": 1}),
++    # A policy that covers the starter's own request covers the delegated one.
++    ({"autoApproval": {"enabled": True, "policies": [{"name": "dev-changes", "match": {"actions": ["update"]}}]}},
++     "auto:dev-changes", {}),
++    # A rule about the workflow client still adds its approvers: the larger count of a group both name.
++    ({"thresholds": [{"when": SENT_BY_WORKFLOWS, "add": 1}]}, None, {"approver-platform": 2}),
++    # A rule that only the starter's own request meets is kept, with the other group's slot beside it.
++    ({"thresholds": [{"when": "automated == False", "add": 2, "group": "approver-dev"},
++                     {"when": SENT_BY_WORKFLOWS, "add": 1}]}, None, {"approver-platform": 2, "approver-dev": 2}),
++    # The starter's policy does not cover the sender when a rule adds approvers for the sender.
++    ({"thresholds": [{"when": SENT_BY_WORKFLOWS, "add": 1}],
++      "autoApproval": {"enabled": True, "policies": [{"name": "dev-changes", "match": {"actions": ["update"]}}]}},
++     None, {"approver-platform": 2}),
++])
++def test_a_delegated_request_needs_what_the_starter_and_the_sender_each_need(rules, auto, slots):
++    """Finding 2's rule, on the rules alone: never fewer approvers than the starter's own request, and never fewer than the
++    request as the workflow client sends it."""
++    decision = ApprovalRules({"environments": {"dev": {"required": 1}}, **rules}).decide(WORKFLOW_FACTS)
++    assert (decision.auto, {slot.group: slot.count for slot in decision.slots}) == (auto, slots)
++
++
++def test_a_delegated_change_carries_the_held_key_warning_of_the_starters_own_change(test_config, keys, monkeypatch):
++    """Reviewer 2, finding 1. Git holds a namespace without a required key. The starter's own PATCH carries the
++    missing_required_key warning, and a warning keeps auto-approval from applying. The same change sent by an operation has
++    a reason, and a plan with a reason got no such finding: the policy that could not approve the PATCH approved it."""
++    import yaml
++
++    with build_world(test_config, keys, monkeypatch) as (_, ctx, git, *_):
++        monkeypatch.setattr(ctx.pipeline, "auto_paused", lambda session: False)
++        monkeypatch.setattr(ctx.pipeline.capacity, "check", lambda *args, **kwargs: CapacityResult("fits", True, None, {}))
++        files = ctx.pipeline.plan_namespace(STARTER, "CRC", NS, action="create").files
++        for path in list(files):
++            doc = yaml.safe_load(files[path])
++            if doc["kind"] == "ResourceQuota":
++                doc["spec"]["hard"]["requests.cpu"] = "6"          # an older catalog's value: the re-render changes it
++            if doc["kind"] == "Namespace":
++                del doc["metadata"]["annotations"]["cmapi.net/team-dl"]
++            files[path] = yaml.safe_dump(doc)
++        git.branches["main"].update(files)
++        raw = {"environments": {"dev": {"required": 1}}, "autoApproval": {"enabled": True, "policies": [
++            {"name": "dev-changes", "match": {"plugin": "namespaces", "actions": ["update"]}}]}}
++        monkeypatch.setattr(ctx.cfg, "approvals", ApprovalRules(raw))
++        etag = f'"{folder_etag(ctx.pipeline.read_folder("CRC", NS["namespace"])[0])}"'
++        body = {"namespace": NS["namespace"]}
++        own = ctx.pipeline.plan_namespace(STARTER, "CRC", body, action="update", if_match=etag)
++        assert any("cmapi.net/team-dl" in warning for warning in own.facts["warnings"]), own.facts["warnings"]
++        assert (own.requirement.auto, own.requirement.auto_fallback, own.requirement.total) == (None, "warnings", 1)
++        actor = Identity(engine.WORKFLOWS_CLIENT, engine.WORKFLOWS_CLIENT, "service", engine.WORKFLOWS_CLIENT,
++                         roles=STARTER.roles)
++        sent = ctx.pipeline.plan_namespace(STARTER, "CRC", body, action="update", if_match=etag, reason=ops.RERENDER_REASON,
++                                           submitted_by=actor)
++        assert (sent.requirement.auto, sent.requirement.auto_fallback, sent.requirement.total) == (None, "warnings", 1)
++        assert sent.facts["warnings"] == own.facts["warnings"]
+diff --git a/cmapi/tests/service/test_usage_verdicts_310.py b/cmapi/tests/service/test_usage_verdicts_310.py
+--- a/cmapi/tests/service/test_usage_verdicts_310.py
++++ b/cmapi/tests/service/test_usage_verdicts_310.py
+@@ -18,7 +18,7 @@
+ import conftest                                                           # noqa: E402
+ from cmapi.capacity.sweep import VerdictRepo, run_sweep                     # noqa: E402
+ from cmapi.capacity.usage import EXPECTED_STEPS, PromUsage                # noqa: E402
+-from cmapi.core.db import Database                                         # noqa: E402
++from cmapi.core.db import Database, REQUIRED_REVISION                      # noqa: E402
+ from cmapi.core.db.models import AnalysisSweepRow, NamespaceVerdictRow    # noqa: E402
+ from cmapi.core.db.repo import JobRepo                                    # noqa: E402
+ from test_flow import NS, OLA, auth, run_jobs                             # noqa: E402
+@@ -323,7 +323,6 @@
+     db = Database(conftest.DB_URL)
+     monkeypatch.setattr(db, "schema_version", lambda: "0009")
+     try:
+-        # Since #21 the code needs 0012 (capacity_snapshots, placement holds); a 0009 schema is still behind, now by three.
+-        assert db.schema_status() == "behind: at 0009, needs 0012"
++        assert db.schema_status() == f"behind: at 0009, needs {REQUIRED_REVISION}"
+     finally:
+         db.engine.dispose()
+diff --git a/docs/14-authorization.md b/docs/14-authorization.md
+--- a/docs/14-authorization.md
++++ b/docs/14-authorization.md
+@@ -63,7 +63,7 @@
+ | `audit:export` | | | | | | | yes | | 0 |
+ | `approvals:relay` | | | | | | | | yes | 0 |
+ 
+-`namespaces:protect` is what makes an operator (#366). No route declares it: the routes check it inside, in the environment of the object. It lets a caller set and remove the operator-only labels and annotations of `metadata-keys.yaml` (`cmapi.net/protected` and `do-not-delete`; a requester gets 403), cancel another person's request, and read employee IDs in the directory (`cmapi/src/cmapi/core/authz.py:160-166`, `cmapi/src/cmapi/core/pipeline.py:304`). It is a permission, not a role name: a role of `authz-roles.yaml` that inherits `cmapi-operator` is an operator, and a role that grants it in some environments makes an operator there only. A file that lists `permissions:` for `cmapi-operator` itself must name `namespaces:protect`, or that role is no longer an operator.
++`namespaces:protect` is what makes an operator (#366). No route declares it: the routes check it inside, in the environment of the object. It lets a caller set and remove the operator-only labels and annotations of `metadata-keys.yaml` (`cmapi.net/protected` and `do-not-delete`; a requester gets 403), cancel another person's request, and read employee IDs in the directory (`cmapi/src/cmapi/core/authz.py:160-166`, `cmapi/src/cmapi/core/pipeline.py:307`). It is a permission, not a role name: a role of `authz-roles.yaml` that inherits `cmapi-operator` is an operator, and a role that grants it in some environments makes an operator there only. A file that lists `permissions:` for `cmapi-operator` itself must name `namespaces:protect`, or that role is no longer an operator.
+ 
+ Each column name has the prefix `cmapi-` in Keycloak. An operator or an admin cannot approve with those roles alone: `requests:approve` is only in `cmapi-approver`. On CRC the group `app-cmapi-rbac-operator` also gives `cmapi-approver`.
+ 
+@@ -175,9 +175,9 @@
+ 
+ | Route group | Where the environment comes from | Source |
+ |---|---|---|
+-| Create, change, delete or extend a namespace, or set or remove its expiry | The cluster's environment | `cmapi/src/cmapi/core/pipeline.py:290`, `:598` |
++| Create, change, delete or extend a namespace, or set or remove its expiry | The cluster's environment | `cmapi/src/cmapi/core/pipeline.py:292`, `:610` |
+ | Read the namespaces of a cluster | The cluster's environment | `cmapi/src/cmapi/plugins/namespaces/router.py:196`, `:237` |
+-| List the adoption candidates or the skipped namespaces, or adopt a namespace (#739: `namespaces:write`) | The cluster's environment | `cmapi/src/cmapi/plugins/adoption/router.py:57`, `cmapi/src/cmapi/core/pipeline.py:715` |
++| List the adoption candidates or the skipped namespaces, or adopt a namespace (#739: `namespaces:write`) | The cluster's environment | `cmapi/src/cmapi/plugins/adoption/router.py:57`, `cmapi/src/cmapi/core/pipeline.py:727` |
+ | Read one request, its events or its approval status | The request's environment | `cmapi/src/cmapi/routers/requests.py:103`, `:116`, `:130` |
+ | Approve, reject, cancel, retry or revert a request | The request's environment | `requests.py:154`, `:188`, `:206`, `:233`, `:267` |
+ | Confirm a prune | The request's environment | `cmapi/src/cmapi/routers/admin.py:136` |
+@@ -200,7 +200,7 @@
+ 
+ ### Step 5: who can approve
+ 
+-An approval has more checks than the permission (`approvals.py:337-364`). They are in this order:
++An approval has more checks than the permission (`approvals.py:358-385`). They are in this order:
+ 
+ | Check | Refusal |
+ |---|---|
+@@ -283,7 +283,7 @@
+ 
+ | Value | Where it comes from | Where it is kept |
+ |---|---|---|
+-| `sub` | The claim `sub` (`claims.py:70`) | The database. Self-approval compares it (`approvals.py:355-356`) |
++| `sub` | The claim `sub` (`claims.py:70`) | The database. Self-approval compares it (`approvals.py:376-377`) |
+ | Username | The claim `preferred_username` (`claims.py:78`) | The database, and as a label of the namespace (`claims.py:3-5`) |
+ | `email` | The claim `email` (`claims.py:74`) | The database |
+ | `employee_id` | The claim `employee_id` (`claims.py:78`) | The database |
+@@ -298,7 +298,7 @@
+ A shared human account, for example `cmapi.requester`, that submits for many people is not in the design. A person cannot use `onBehalfOf` (`checks.py:74-78`), so a shared account would be recorded as the requester. It would have three effects:
+ 
+ - Attribution is lost. Each request would carry the `sub` and the username of the shared account, and not those of the person.
+-- The self-approval check fails. The check compares `sub` values (`approvals.py:355-356`). The requester would carry the `sub` of the shared account. A person who submits through it and then approves with their own account has another `sub`, so the check would not refuse.
++- The self-approval check fails. The check compares `sub` values (`approvals.py:376-377`). The requester would carry the `sub` of the shared account. A person who submits through it and then approves with their own account has another `sub`, so the check would not refuse.
+ - The employee ID record is lost. The token of the shared account has one `employee_id`, or none, and a person's write needs one when the instance requires it (`checks.py:79-81`).
+ 
+ A tool that must act for people has its own path: see the next section.
+@@ -313,7 +313,7 @@
+ 
+ ### Tools that act for people
+ 
+-A tool signs in with the client credentials grant. It is a service client, or an account that holds a role in `identity.automationRoles`. The default role is `cmapi-onboarding`, and `cmapi-automation` holds it (`checks.py:1-15`; `docs/15`, "The clients"). The tool is the caller. Three cases follow (`checks.py:70-95`, called from `pipeline.py:296`):
++A tool signs in with the client credentials grant. It is a service client, or an account that holds a role in `identity.automationRoles`. The default role is `cmapi-onboarding`, and `cmapi-automation` holds it (`checks.py:1-15`; `docs/15`, "The clients"). The tool is the caller. Three cases follow (`checks.py:70-95`, called from `pipeline.py:298`):
+ 
+ | Case | What cmapi does | Source |
+ |---|---|---|
+@@ -321,7 +321,7 @@
+ | The tool sends `onBehalfOf`: a username or an employee ID | cmapi looks the value up in the directory. The person must be enabled, or the answer is 422 `unknown-user`. The person is recorded as the requester and the tool as the caller. The request is recorded as automated | `checks.py:89-95` |
+ | A person sends `onBehalfOf` | 422 `on-behalf-of-not-allowed` | `checks.py:74-78`; `problem_docs.py:105` |
+ 
+-Self-approval uses the requester and the submitter. The ledger refuses the requester as approver: `requester_sub` is the `sub` of the named person (`checks.py:49-53`, `pipeline.py:873`, `approvals.py:355-356`). It also refuses the submitter, which is the `sub` of the tool, unless the approval rule has `selfApproval: true` (`cmapi/src/cmapi/core/db/repo.py:247-249`, `approvals.py:353-354`). The record keeps the submitter in `submittedBySub`, and the response leaves it out (`checks.py:59-64`, `views.py:25-27`).
++Self-approval uses the requester and the submitter. The ledger refuses the requester as approver: `requester_sub` is the `sub` of the named person (`checks.py:49-53`, `pipeline.py:885`, `approvals.py:376-377`). It also refuses the submitter, which is the `sub` of the tool, unless the approval rule has `selfApproval: true` (`cmapi/src/cmapi/core/db/repo.py:247-249`, `approvals.py:374-375`). The record keeps the submitter in `submittedBySub`, and the response leaves it out (`checks.py:59-64`, `views.py:25-27`).
+ 
+ With `onBehalfOf`, cmapi trusts the tool to name the person. The directory proves that the person exists and is enabled. It does not prove that the person signed in.
+ 
+@@ -370,7 +370,7 @@
+ | A caller cancels a request that is not theirs and does not hold `namespaces:protect` in its environment | "Only the requester or an operator can cancel" | `cmapi/src/cmapi/core/lifecycle.py:125`, `cmapi/src/cmapi/routers/requests.py:211` |
+ | A write sets or removes an operator-only label or annotation (`cmapi.net/protected`, `do-not-delete`) and the caller does not hold `namespaces:protect` in the environment | "Needs namespaces:protect in <environment>. Keys: <keys>." (the cluster's environment, #532) | `cmapi/src/cmapi/core/metadata.py:1405` |
+ 
+-The ledger also refuses a relay client without `approvals:relay` with this code ("Relay client lacks approvals:relay", `cmapi/src/cmapi/core/approvals.py:347`), but no route can reach it: the approve route in `routers/requests.py` passes no relay to `ApprovalLedger.approve` (see "What is not built").
++The ledger also refuses a relay client without `approvals:relay` with this code ("Relay client lacks approvals:relay", `cmapi/src/cmapi/core/approvals.py:368`), but no route can reach it: the approve route in `routers/requests.py` passes no relay to `ApprovalLedger.approve` (see "What is not built").
+ 
+ A sample 403, taken from a run of the service suite's app on 2026-11-13. A caller with the role `cmapi-viewer` sent `POST /api/v1/admin/auto-approval:pause`:
+ 
+@@ -394,7 +394,7 @@
+ |---|---|
+ | Routes for quotas, service accounts, grants, configuration, cluster onboarding, reload, events and audit export | Not built. Their permissions exist in `authz.py`, and no route uses them |
+ | `adoption:write`: the scan of a cluster and the unmanaged-namespaces report (#252's admin operations) | Not built. The adoption of one namespace is self-service: its three routes need `namespaces:write` in the cluster's environment, and the approval rules gate it (#739, the owner's decision of 2026-11-26 on #26). The routes declare and enforce the same permission (`cmapi/src/cmapi/plugins/adoption/router.py`, `ADOPT_PERMISSION`) |
+-| The approval relay for email, ServiceNow and chat (`approvals:relay`) | The check exists in `approvals.py:344-347`. No route accepts a relayed approval |
++| The approval relay for email, ServiceNow and chat (`approvals:relay`) | The check exists in `approvals.py:365-368`. No route accepts a relayed approval |
+ | A scope by team or by namespace name | Not designed. A role with `namespaces:create` can ask for each name that is not reserved (`authz.py:8-10`) |
+ 
+ ## Proof
+diff --git a/docs/21-usage-from-thanos.md b/docs/21-usage-from-thanos.md
+--- a/docs/21-usage-from-thanos.md
++++ b/docs/21-usage-from-thanos.md
+@@ -115,9 +115,9 @@
+ 
+ | Rule | API group and resources | Verbs | Why cmapi needs it |
+ |---|---|---|---|
+-| 1 (`examples/baseline/cmapi-reader-rbac.yaml:23-25`) | core: `namespaces`, `nodes`, `resourcequotas`, `limitranges`, `serviceaccounts` | get, list, watch | Namespaces, ResourceQuotas and LimitRanges are the kinds `WatchCache` watches (`cmapi/src/cmapi/core/clients/kube.py:402`), and check 6 lists Namespaces (`cmapi/src/cmapi/core/registry.py:601`). `NodeCache` watches Nodes (`cmapi/src/cmapi/core/clients/nodes.py:33`, `:114`). The adoption plan lists a namespace's ServiceAccounts to count what stays unmanaged: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:678-688`), over `UNADOPTED_KINDS` (`cmapi/src/cmapi/core/adoption.py:43`) |
++| 1 (`examples/baseline/cmapi-reader-rbac.yaml:23-25`) | core: `namespaces`, `nodes`, `resourcequotas`, `limitranges`, `serviceaccounts` | get, list, watch | Namespaces, ResourceQuotas and LimitRanges are the kinds `WatchCache` watches (`cmapi/src/cmapi/core/clients/kube.py:402`), and check 6 lists Namespaces (`cmapi/src/cmapi/core/registry.py:601`). `NodeCache` watches Nodes (`cmapi/src/cmapi/core/clients/nodes.py:33`, `:114`). The adoption plan lists a namespace's ServiceAccounts to count what stays unmanaged: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:690-700`), over `UNADOPTED_KINDS` (`cmapi/src/cmapi/core/adoption.py:43`) |
+ | 2 (`examples/baseline/cmapi-reader-rbac.yaml:26-28`) | core: `pods`, `persistentvolumeclaims` | list | The delete thresholds count a namespace's pods and PVCs: `Pipeline.workload_counts` (`cmapi/src/cmapi/core/pipeline.py:261-267`) |
+-| 3 (`examples/baseline/cmapi-reader-rbac.yaml:29-31`) | `rbac.authorization.k8s.io`: `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | get, list, watch | The adoption plan lists a namespace's RoleBindings in the same count: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:678-688`). No code reads the other three today |
++| 3 (`examples/baseline/cmapi-reader-rbac.yaml:29-31`) | `rbac.authorization.k8s.io`: `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | get, list, watch | The adoption plan lists a namespace's RoleBindings in the same count: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:690-700`). No code reads the other three today |
+ | 4 (`examples/baseline/cmapi-reader-rbac.yaml:32-34`) | `security.openshift.io`: `securitycontextconstraints` | get, list, watch | No code reads it today |
+ | 5 (`examples/baseline/cmapi-reader-rbac.yaml:35-37`) | `user.openshift.io`: `users`, `groups`, `identities` | get, list, watch | The identity check reads `users/~`, which every authenticated user may read (`cmapi/src/cmapi/core/clients/kube.py:262-264`); no code lists the others today |
+ | 6 (`examples/baseline/cmapi-reader-rbac.yaml:38-40`) | `quota.openshift.io`: `clusterresourcequotas` | get, list, watch | No code reads it today |
+@@ -215,7 +215,7 @@
+ - **The daily usage sweep** reads the same source, every namespace of a cluster at one instant, in batches of eight, with a
+   120-second timeout per query (`cmapi/src/cmapi/capacity/usage.py:256-264`, `cmapi/src/cmapi/capacity/sweep.py:87`).
+ - **A namespace create never queries Thanos.** Only a quota change on an existing namespace reads usage
+-  (`cmapi/src/cmapi/core/pipeline.py:462-469`). A test creates a namespace on PostgreSQL with `usage.source: thanos` and both
++  (`cmapi/src/cmapi/core/pipeline.py:467-474`). A test creates a namespace on PostgreSQL with `usage.source: thanos` and both
+   grants missing: it is auto-approved, reaches `synced`, and makes no monitoring call; the quota change after it plans with
+   usage `unavailable` (`cmapi/tests/service/test_reader_thanos_grants_724.py:428-470`).
+ 
+diff --git a/docs/citations.lock.json b/docs/citations.lock.json
+--- a/docs/citations.lock.json
++++ b/docs/citations.lock.json
+@@ -1,5 +1,5 @@
+ {
+- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|337-364": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|358-385": [
+   "    def approve(self, approver: Identity, *, permitted: bool | None = None, relay: Identity | None = None,",
+   "                relay_permitted: bool | None = None, comment: str = \"\") -> bool:",
+   "        \"\"\"approver is the eligible person; relay is the channel client (approvals:relay) if any.",
+@@ -29,20 +29,20 @@
+   "        return self.met",
+   ""
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|344-347": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|365-368": [
+   "        if relay is not None:",
+   "            ok = relay_permitted if relay_permitted is not None else \"approvals:relay\" in builtin_permissions(relay)",
+   "            if not ok:",
+   "                raise Problem.forbidden(\"Relay client lacks approvals:relay\")"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|347-347": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|368-368": [
+   "                raise Problem.forbidden(\"Relay client lacks approvals:relay\")"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|353-354": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|374-375": [
+   "        if approver.sub in self.client_owner_subs or approver.sub == self.operation_starter_sub:",
+   "            raise Problem.conflict(\"self-approval\", \"The operation starter or client owner cannot approve\")"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|355-356": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|376-377": [
+   "        if approver.sub == self.requester_sub and not self.requirement.self_approval:",
+   "            raise Problem.conflict(\"self-approval\", \"Requesters cannot approve their own request here\")"
+  ],
+@@ -504,22 +504,22 @@
+   "                                 self.identity.get(\"requireOnBehalfOf\", False),",
+   "                                 self.identity.get(\"automationRoles\", [\"cmapi-onboarding\"]))"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|290-290": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|292-292": [
+   "        self.cfg.roles.require(who, \"namespaces:create\" if action == \"create\" else \"namespaces:write\", env)"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|296-296": [
+-  "        requester = requester or self.requester_for(who, body.get(\"onBehalfOf\"))"
++ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|298-298": [
++  "        direct = self.requester_for(who, body.get(\"onBehalfOf\"))"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|304-304": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|307-307": [
+   "        operator = self.cfg.roles.is_operator(who, env)"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|598-598": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|610-610": [
+   "        self.cfg.roles.require(who, \"namespaces:write\", env)"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|715-715": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|727-727": [
+   "        self.cfg.roles.require(who, ADOPT_PERMISSION, env)"
+  ],
+- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|873-873": [
++ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|885-885": [
+   "            requirement=requirement_to_json(req), requester=plan.requester.record(), requester_sub=plan.requester.sub,"
+  ],
+  "docs/14-authorization.md|cmapi/src/cmapi/core/problem_docs.py|105-105": [
+@@ -1559,7 +1559,7 @@
+   "            return (len(client.list(\"Pod\", namespace=ns)[\"items\"]),",
+   "                    len(client.list(\"PersistentVolumeClaim\", namespace=ns)[\"items\"]))"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|462-469": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|467-474": [
+   "        # A quota change on an existing namespace reads its live 14-day usage (docs/01, \"Quota changes on existing namespaces\");",
+   "        # nothing else does: \"Never queried while creating a namespace or setting its first quota\" (docs/01, Thanos on onboarding).",
+   "        usage_view, usage_facts = None, {}",
+@@ -1569,7 +1569,7 @@
+   "            if old_hard.keys() != hard.keys() or any(qty(old_hard[k]) != qty(hard[k]) for k in hard):",
+   "                usage_view, usage_facts = plan_usage(self.usage.namespace(cluster_id, ns), old_hard, hard)"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|678-688": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|690-700": [
+   "    def _unadopted_counts(self, cluster_id: str, ns: str) -> dict[str, int | None]:",
+   "        \"\"\"D2: how many ServiceAccounts and RoleBindings the namespace has, which the adoption leaves unmanaged. A kind that",
+   "        cannot be read is null (not known), never 0.\"\"\"",
+diff --git a/docs/reviews/2026-12-01-issue-26-operations/design.md b/docs/reviews/2026-12-01-issue-26-operations/design.md
+--- a/docs/reviews/2026-12-01-issue-26-operations/design.md
++++ b/docs/reviews/2026-12-01-issue-26-operations/design.md
+@@ -42,6 +42,9 @@
+   queued for later. `maxConcurrentSteps` (integrations.yaml, default 4) counts only the rows `Running` across every run: the
+   jobs that are due or running now. docs/02: "separate from request jobs, so operations never starve them". A run of 500
+   namespaces therefore never puts 500 due jobs ahead of the request jobs.
++  A Waiting row's poll, and the next attempt of a retry after its backoff, run without taking a slot (review of #774,
++  reviewer 1's finding 6, not taken): each is the row's one job, a fan-out's `parallelism` bounds how many rows of a run
++  wait, and a second job to admit each poll would double the jobs the cap is there to keep down.
+ 
+ ## D3. The step's identity: delegation, not impersonation
+ 
+@@ -53,9 +56,24 @@
+ - The step acts as `svc-cmapi-workflows` (`StepContext.actor`), a service identity of its own, holding the roles of the token
+   that started the run (stored in `operations.started_by`). A step can do no more than its starter could, in the environments
+   where the starter could (a confused deputy is not possible), and a plan checks `namespaces:write` against those roles.
+-- Each request it opens has the starter as its requester and the step's client as the sender (`StepContext.requester`):
+-  `requester_username` and `requester_sub` are the starter's, `requester_kind` is `service`, `requester_client` and
+-  `requester.submittedByClient` are `svc-cmapi-workflows`, and `automated` is true.
++- Each request it opens has the starter as its requester and the step's client as the sender
++  (`Pipeline.plan_namespace(starter, ..., submitted_by=actor)`): `requester_username` and `requester_sub` are the starter's,
++  `requester_kind` is `service`, `requester_client` and `requester.submittedByClient` are `svc-cmapi-workflows`, and
++  `automated` is true.
++- The plan checks the starter as it checks the starter's own request (review of #774): the permission, and the identity
++  rules of `resolve_requester` (a token with no `employee_id` where the instance requires one is 422 `identity-incomplete`,
++  and the step's row is Failed with it).
++- The approval rules decide the request twice (`ApprovalRules.decide`, review of #774): as sent (`automated` true,
++  `requesterClient` `svc-cmapi-workflows`, the operation's `reason`), and as the starter's own request (the plan's
++  `starterApprovalFacts`: the starter's `automated` and client, and no `reason`). The request must satisfy both: where both
++  need approvers, every slot of each, with the larger count in a group both name. So an operation never gets an approval
++  that the starter's own request would not get. An auto-approval policy that names `svc-cmapi-workflows` in
++  `requester.clients`, or the operation's reason in `match.reason`, cannot approve alone what the starter's request needs a
++  person for. A rule that reads the sender can still add approvers to an operation's requests. This is the delegation of
++  RFC 8693, section 1.1: "while B may have delegated some of its rights to A, any actions taken are being taken by A
++  representing B" (fetched 2026-12-01); the rights are B's, the starter's, and no more.
++- The plan of an operation's change carries the `missing_required_key` warning of a namespace that lacks a required key,
++  as the starter's own PATCH does, so the warning guard of auto-approval holds for both (`Pipeline._plan_namespace`).
+ - The approval ledger refuses the requester's subject as an approver, so the starter cannot approve the requests of the run
+   where the environment forbids self-approval. docs/01, "Approval of record": the approver is "not the person who started the
+   operation". Where an environment allows self-approval (rnd and dev in the examples), the same rule as for a person's own
+@@ -183,6 +201,10 @@
+ fingerprint of the template and the parameters: the same caller, key and body get the run it started for as long as the run is
+ kept; the same key with another body is 409 `idempotency-replay`. The header's description in the API says so.
+ 
++A replay is a read of the run, so it is checked as `GET /api/v1/operations/{id}` is (D9): `operations:run`, and the
++template's own permissions, where the stored run acts, before the run or its ID is returned (review of #774). The key is
++read under the engine's lock, so two starts with one key at the same moment start one run and both answer with it.
++
+ ## D14. Smaller choices
+ 
+ - Operation IDs are `op-YYYYMMDD-<8 hex>`, random like a placement's ID, so a start takes no day lock.
+@@ -193,6 +215,13 @@
+   namespace with no ResourceQuota that cmapi rendered (an adopted one) is not selected.
+ - "a decrease below current use is skipped": the live quota's `status.used` against the plan's new hard values, through
+   `TierCatalog.compare`'s `below_used`.
++- A step about a cluster runs only while the cluster is in the environments recorded at the start (`operations.environments`,
++  D9); a cluster that clusters.yaml moved to another environment since fails the step, so a report is never read under an
++  environment's grant that no longer covers its cluster (review of #774).
++- A step's Idempotency-Key is `<operation>/<step>/<item>` when that fits the 100 characters of
++  `change_requests.idempotency_key`, and `op-step:` with its SHA-256 otherwise (a cluster ID and a namespace are up to 63
++  characters each).
++- The report lists the steps in the template's order, then the items by name.
+ - The requests a run opens do not take tokens from the team's rate-limit bucket (`team_request`, #689), which counts the writes
+   of callers of the API. A run is bounded by its own caps instead: `batchSize` and `maxOpenPerCluster` (D10).
+ - The locks, in one order everywhere: a step's job locks its own row, then the engine's advisory lock, then the runs' rows; a

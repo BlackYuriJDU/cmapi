@@ -84,7 +84,7 @@ class Database:
             return str(exc)
 
 
-REQUIRED_REVISION = "0012"    # placement reads 0012's capacity_snapshots and placement holds (#21); 0011: the holds (#62)
+REQUIRED_REVISION = "0013"    # the operations API reads 0013's operations and operation_steps (#26); 0012: placement (#21)
 
 
 FUTURE_REVISION = re.compile(r"([0-9]{4})(?:_[a-z0-9_]+)?")   # the repository's convention: four digits, counting up

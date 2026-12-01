@@ -236,6 +236,11 @@ class Pipeline:
             raise folder_not_yaml(ns, errors)
         return files, sha
 
+    def read_folder(self, cluster_id: str, ns: str) -> tuple[dict[str, str], str]:
+        """The namespace's folder on the default branch and its head: the files a plan starts from, checked as a plan checks
+        them (502 git-unavailable, 409 folder-not-utf8 or folder-not-yaml)."""
+        return self._read_folder(cluster_id, ns)
+
     def removable_folder(self, cluster_id: str, ns: str, ref: str) -> dict[str, str]:
         """Every path a delete of the namespace removes: each file of its folder at ref, at any depth, whatever made it (#616).
         A submodule is refused: its removal also changes .gitmodules at the repository's root, outside the folder, which the
@@ -266,15 +271,20 @@ class Pipeline:
 
     # ---- plan a create or update
     def plan_namespace(self, who: Identity, cluster_id: str, body: Mapping[str, Any], *, action: str,
-                       if_match: str | None = None, reason: str | None = None) -> Plan:
+                       if_match: str | None = None, reason: str | None = None, submitted_by: Identity | None = None) -> Plan:
+        """`submitted_by`: the client that sends the request for `who`, when it is not `who` (an operation's step: `who` is
+        the person who started the run and `submitted_by` is svc-cmapi-workflows, docs/02 rule 4). `who` is checked as on
+        their own request: the permission, the identity rules (requester_for) and the approval rules. The approval rules
+        are also decided for the sender, and the request must satisfy both (ApprovalRules.decide; design.md, D3)."""
         try:
-            return self._plan_namespace(who, cluster_id, body, action=action, if_match=if_match, reason=reason)
+            return self._plan_namespace(who, cluster_id, body, action=action, if_match=if_match, reason=reason,
+                                        submitted_by=submitted_by)
         except Problem as exc:
             count_refusal(exc)
             raise
 
     def _plan_namespace(self, who: Identity, cluster_id: str, body: Mapping[str, Any], *, action: str,
-                        if_match: str | None = None, reason: str | None = None) -> Plan:
+                        if_match: str | None = None, reason: str | None = None, submitted_by: Identity | None = None) -> Plan:
         st = self.registry.writable(cluster_id)
         env = st.policy.environment
         self.check_env_served(env)
@@ -285,7 +295,8 @@ class Pipeline:
         if action == "create":
             check_name(ns, self.reserved)
             check_not_unmanaged(ns, cache.namespace(ns))
-        requester = self.requester_for(who, body.get("onBehalfOf"))
+        direct = self.requester_for(who, body.get("onBehalfOf"))
+        requester = Requester(direct.person, submitted_by, automated=True) if submitted_by else direct
         if action == "create":
             # The label is only written at create; refuse here, not as a 422 from the API server at apply. The refusal is
             # explicit: a ValueError that escapes a route is the service's fault, 500 internal-error (#648).
@@ -428,8 +439,10 @@ class Pipeline:
         if action != "create":
             metadata_diff = self.cfg.metadata.metadata_diff(metadata_of(prev_ns), metadata_of(namespace_doc(files)), sent)
             findings = [*findings, *self._environment_moved(cluster_id, ns, prev_ns, env)]
-        if action == "update" and reason is None:
-            # A PATCH, whose body can add a key: the expiry calls (reason expiration:...) cannot, so they get no finding.
+        if action == "update" and (reason is None or submitted_by is not None):
+            # A PATCH, whose body can add a key: the expiry calls (reason expiration:...) cannot, so they get no finding. An
+            # operation's request is decided as its starter's own PATCH would be, so it carries the finding, and the warning
+            # keeps auto-approval from applying to it as it does to the PATCH.
             findings = [*findings, *self._held_key_findings(cluster_id, sources, labels, anns)]
         # Every change is sized from the quota that Git holds and the cluster enforces, never from the catalog (#710). A
         # namespace rendered from an older catalog is tier-outdated, and the change that renders it again is "an ordinary
@@ -481,6 +494,13 @@ class Pipeline:
         # tier gives). It does not depend on the beyond-tier keys: a change to a tier with a higher value raises it too.
         exposure_base = hard if quotas_held else resolved.quota if action == "create" else old_hard
         raised = exposure_raised(exposure_base, hard)
+        if submitted_by:
+            # What the rules read about the sender, as the starter's own request would say it: decided beside the facts of
+            # the request as sent, which name the workflow client (ApprovalRules.decide). Stored with the plan, so the
+            # decision that submit takes again is the same one.
+            facts["starterApprovalFacts"] = {"automated": direct.automated, "requesterClient": facts["requesterClient"],
+                                             "reason": None}
+            facts["requesterClient"] = submitted_by.client_id
         facts.update({"beyondTier": bool(beyond), "beyondTierKeys": sorted(beyond), "networkExposure": bool(raised)})
         requirement = self._decide(facts)
         beyond_view = self.beyond_view(facts, beyond)
