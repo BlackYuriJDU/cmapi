@@ -119,7 +119,7 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
             n = d.apply_folder(writes, row.namespace)
             pruned = d.prune_objects(row.namespace, files, previous)
             cache = _reader_cache(ctx, row.cluster_id)
-            ok, why = confirmed_by_read(_live(cache), row.namespace, files, previous, **_rules(ctx))
+            ok, why = confirmed_by_read(_live(cache.client), row.namespace, files, previous, **_rules(ctx))
             op.set(objects=n, pruned=pruned, confirmed=ok, reason=why)
         if not ok:
             raise _NotYet(why)
