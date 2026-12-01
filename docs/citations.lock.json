@@ -1,5 +1,5 @@
 {
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|336-363": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|357-384": [
   "    def approve(self, approver: Identity, *, permitted: bool | None = None, relay: Identity | None = None,",
   "                relay_permitted: bool | None = None, comment: str = \"\") -> bool:",
   "        \"\"\"approver is the eligible person; relay is the channel client (approvals:relay) if any.",
@@ -29,20 +29,20 @@
   "        return self.met",
   ""
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|343-346": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|364-367": [
   "        if relay is not None:",
   "            ok = relay_permitted if relay_permitted is not None else \"approvals:relay\" in builtin_permissions(relay)",
   "            if not ok:",
   "                raise Problem.forbidden(\"Relay client lacks approvals:relay\")"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|346-346": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|367-367": [
   "                raise Problem.forbidden(\"Relay client lacks approvals:relay\")"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|352-353": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|373-374": [
   "        if approver.sub in self.client_owner_subs or approver.sub == self.operation_starter_sub:",
   "            raise Problem.conflict(\"self-approval\", \"The operation starter or client owner cannot approve\")"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|354-355": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|375-376": [
   "        if approver.sub == self.requester_sub and not self.requirement.self_approval:",
   "            raise Problem.conflict(\"self-approval\", \"Requesters cannot approve their own request here\")"
  ],
@@ -338,7 +338,7 @@
   "        return None",
   "    return Requirement(rule=d[\"rule\"], slots=tuple(Slot(**s) for s in d[\"slots\"]), self_approval=d[\"selfApproval\"],"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/docs.py|349-354": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/docs.py|355-360": [
   "            if permission:",
   "                desc += f\"\\n\\n**Requires** `{permission}`.\"",
   "            op_id = f\"{self.plugin}_{fn.__name__}\"",
@@ -504,28 +504,28 @@
   "                                 self.identity.get(\"requireOnBehalfOf\", False),",
   "                                 self.identity.get(\"automationRoles\", [\"cmapi-onboarding\"]))"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|282-282": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|292-292": [
   "        self.cfg.roles.require(who, \"namespaces:create\" if action == \"create\" else \"namespaces:write\", env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|288-288": [
-  "        requester = self.requester_for(who, body.get(\"onBehalfOf\"))"
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|298-298": [
+  "        direct = self.requester_for(who, body.get(\"onBehalfOf\"))"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|296-296": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|307-307": [
   "        operator = self.cfg.roles.is_operator(who, env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|590-590": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|610-610": [
   "        self.cfg.roles.require(who, \"namespaces:write\", env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|707-707": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|727-727": [
   "        self.cfg.roles.require(who, ADOPT_PERMISSION, env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|865-865": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|885-885": [
   "            requirement=requirement_to_json(req), requester=plan.requester.record(), requester_sub=plan.requester.sub,"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/problem_docs.py|104-104": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/problem_docs.py|105-105": [
   "    \"on-behalf-of-not-allowed\": \"Remove `onBehalfOf`. A person calls as themselves.\","
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/problem_docs.py|105-105": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/problem_docs.py|106-106": [
   "    \"on-behalf-of-required\": \"Name the person in `onBehalfOf`. A service client must say for whom it calls.\","
  ],
  "docs/14-authorization.md|cmapi/src/cmapi/core/views.py|25-27": [
@@ -538,7 +538,7 @@
   "    app.include_router(health.version_router)"
  ],
  "docs/14-authorization.md|cmapi/src/cmapi/main.py|204-208": [
-  "    authed_routers = (me.router, requests.router, admin.router, *cfg.plugins.routers())",
+  "    authed_routers = (me.router, requests.router, operations.router, admin.router, *cfg.plugins.routers())",
   "    # Each route that takes a token takes one from its caller's bucket, after the sign-in (routers/__init__.py, rate_limit;",
   "    # #689). The routes with no token (the version, health, the problem pages, the docs) have no caller to count.",
   "    for r in authed_routers:",
@@ -1550,7 +1550,7 @@
  "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/policyreports.py|38-38": [
   "POLICY_KINDS = (\"ValidatingPolicy\",)"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|256-262": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|261-267": [
   "    def workload_counts(self, cluster_id: str, ns: str) -> tuple[int, int]:",
   "        \"\"\"Pods and PVCs in a namespace, for the delete thresholds. A live read: unknown is 503, never 0.\"\"\"",
   "        client = self.registry.cache(cluster_id).client",
@@ -1559,7 +1559,7 @@
   "            return (len(client.list(\"Pod\", namespace=ns)[\"items\"]),",
   "                    len(client.list(\"PersistentVolumeClaim\", namespace=ns)[\"items\"]))"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|454-461": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|467-474": [
   "        # A quota change on an existing namespace reads its live 14-day usage (docs/01, \"Quota changes on existing namespaces\");",
   "        # nothing else does: \"Never queried while creating a namespace or setting its first quota\" (docs/01, Thanos on onboarding).",
   "        usage_view, usage_facts = None, {}",
@@ -1569,7 +1569,7 @@
   "            if old_hard.keys() != hard.keys() or any(qty(old_hard[k]) != qty(hard[k]) for k in hard):",
   "                usage_view, usage_facts = plan_usage(self.usage.namespace(cluster_id, ns), old_hard, hard)"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|670-680": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/pipeline.py|690-700": [
   "    def _unadopted_counts(self, cluster_id: str, ns: str) -> dict[str, int | None]:",
   "        \"\"\"D2: how many ServiceAccounts and RoleBindings the namespace has, which the adoption leaves unmanaged. A kind that",
   "        cannot be read is null (not known), never 0.\"\"\"",

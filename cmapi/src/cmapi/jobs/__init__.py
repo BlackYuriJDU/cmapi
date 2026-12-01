@@ -4,7 +4,8 @@
 Delivery (#286) is a chain of jobs with one external effect each (jobs/delivery.py): push_branch, open_pr, pr_checks, apply
 (apply mode), merge, then watch_sync or prune as before, and git_cleanup at the end. git_reconcile runs every 15 minutes.
 expire_check runs daily: the expiry notices, grace and the delete request after grace (#263). capacity_snapshot runs every
-capacity.yaml snapshotInterval: each cluster's capacity snapshot (#21)."""
+capacity.yaml snapshotInterval: each cluster's capacity snapshot (#21). operation_step runs one step of an operation on the
+built-in engine (#26, core/operations.py)."""
 from __future__ import annotations
 
 from cmapi.jobs.apply import apply
@@ -22,6 +23,7 @@ from cmapi.jobs.rejections_prune import REJECTIONS_PRUNE_EVERY, rejections_prune
 from cmapi.jobs.token_renew import TOKEN_RENEW_EVERY, token_renew
 from cmapi.jobs.usage_sweep import USAGE_SWEEP_EVERY, usage_sweep
 from cmapi.jobs.watch_sync import prune, watch_sync
+from cmapi.core.operations import STEP_JOB, run_step
 
 HANDLERS = {
     "push_branch": push_branch,
@@ -41,6 +43,7 @@ HANDLERS = {
     "usage_sweep": usage_sweep,
     "expire_check": expire_check,
     "capacity_snapshot": capacity_snapshot,
+    STEP_JOB: run_step,                     # one step of an operation on the built-in engine (#26, core/operations.py)
 }
 
 RECURRING = {"approval_timeout": APPROVAL_TIMEOUT_EVERY, "git_reconcile": GIT_RECONCILE_EVERY,

@@ -19,6 +19,8 @@ The database is PostgreSQL through CloudNativePG, or an existing PostgreSQL serv
 | `expiration_notices` | One expiry notice for a namespace | No code writes it yet. The job `expire_check` is not built | No code reads it yet |
 | `policy_rejections` | One refusal of cmapi before Git on one UTC day, or Kyverno's warnings on a plan that became a request (#302) | `RejectionRepo.record` (`core/rejections.py`), from the namespace routes, `_submit` and the job `pr_checks`; pruned by the job `rejections_prune` | `GET /api/v1/policies/rejections` |
 | `capacity_reservations` | The CPU and memory that one open request holds on its cluster until its quota is live (#62; docs/02, Placement, "Reservations") | `POST /api/v1/capacity:place` for a placement's 15-minute hold (#21, `plugins/capacity/placement.py`); `Pipeline.submit` through `SimulatedCapacity.reserve` (`core/capacity_backend.py`), under the cluster's advisory lock; `RequestRepo.move` releases a hold as the request leaves a holding state, takes it again on a `:retry` into one, and moves its expiry on at each step between | The capacity check of every plan, dry run, submit, last approval and `:retry` (`SimulatedCapacity.check`), and placement |
+| `operations` | One run of an operation template on the built-in engine: its parameters, its phase, who started it, and its report once it ends (#26, migration `0013`) | `POST /api/v1/operations` (`routers/operations.py`, `start`); the scheduler of the engine (`advance`, `core/operations.py`) moves its phase and writes its report; `:cancel` records who stopped it | `GET /api/v1/operations` and `GET /api/v1/operations/{operation_id}`; the scheduler |
+| `operation_steps` | One step of a run, or one item of a fan-out step: its phase, its failed attempts, its outputs (a request it opened) and its last error (#26, `0013`) | The scheduler creates and starts each row (`advance`), and the job `operation_step` records what the step did (`run_step`, `core/operations.py`) | The same, and `GET /api/v1/operations/{operation_id}` |
 | `capacity_snapshots` | One scope (the cluster, a zone or a node role) of one cluster's capacity at the end of one snapshot interval (#21; docs/02, "Stored capacity") | The worker job `capacity_snapshot` (`jobs/capacity_snapshot.py`, `capacity/snapshots.py`), every capacity.yaml `snapshotInterval`, and on `POST /api/v1/clusters/{clusterId}/capacity/snapshots:run`; it deletes the rows past 13 months | Placement (freshness, zones, the 14-day p95 of use), `GET /api/v1/clusters/{clusterId}/capacity` and `GET /api/v1/capacity` |
 
 ## Relations
@@ -34,8 +36,14 @@ change_requests (request_id)
   |-- policy_rejections.request_id       many stored findings for one request; a refusal before a request has none
   |-- capacity_reservations.request_id   the holds of one request, one active at a time; a placement's hold has none until a create claims it (#21)
 
+operations (operation_id)
+  |-- operation_steps.operation_id       the steps of one run, one row per step or per fan-out item
+
 audit_events, jwks_keys, admin_switches, expiration_notices: no foreign key
 ```
+
+A request that a step opens is not linked by a key: its ID is in the step's `outputs.requestId`, and the request records the
+step's client `svc-cmapi-workflows` and the person who started the run (#26, docs/reviews/2026-12-01-issue-26-operations/design.md, D8).
 
 <!-- markdownlint-disable MD033 -->
 <picture>
@@ -61,6 +69,11 @@ These indexes and constraints carry correctness. The code relies on each of them
 | A requester is a person or a service | The check `ck_cr_requester_kind` | Migration `0001`, line 54 |
 | A hold is released with its reason, or not at all | The check `ck_resv_released`: `released_at` and `released_why` are both set or both null. `released_why` is the state the request moved to (`synced`, `rejected`, `cancelled`, `timeout`, `failed`, `superseded`, `sync_failed`) or `expired`. No code writes `observed` (docs/02's list): each reader stops counting a hold from its own watch, and the row stays active until the lifecycle releases it | Migration `0011` |
 | Two requests cannot both take a cluster's last headroom | Not an index: the advisory lock of the cluster (`ReservationRepo.lock_cluster`, `repo.py`), taken in the transaction that checks a hold and writes it. The partial index `idx_resv_active` keeps the sum of a cluster's active holds cheap | Migration `0011`, #62 |
+
+| One run per Idempotency-Key of a caller | The partial unique index `uq_op_idempotency` on `(started_by_sub, idempotency_key)`, and the check `ck_op_idempotency`: a key has its fingerprint | Migration `0013` |
+| A run or a step is final exactly when it has its end time | The checks `ck_op_finished` (`finished_at` is set when the phase is not `Pending` or `Running`) and `ck_opstep_finished` (the same, for a phase not `Pending`, `Running` or `Waiting`), with `ck_op_phase` and `ck_opstep_phase` naming the phases | Migration `0013` |
+| One row per step and fan-out item of a run | The primary key of `operation_steps`, `(operation_id, step, item)`; `item` is `''` for a step that is not fanned out. One pending job per row: its `operation_step` job's `payload.kind` is `<operation>/<step>/<item>`, under `uq_jobs_pending` | Migration `0013`, `queue_step` (`core/operations.py`) |
+| The engine's caps count what is in flight across every run | Not an index: the advisory lock of the engine (`lock_engine`, `core/operations.py`), taken by every scheduler pass; the partial index `idx_opstep_active` keeps the count of rows `Running` or `Waiting` cheap | Migration `0013` |
 
 The states of a request are in `cmapi/src/cmapi/core/lifecycle.py`. The eight open states are `pending_approval`, `approved`, `pr_open`, `applied`, `merge_failed`, `merged`, `awaiting_prune` and `sync_failed` (`core/db/models.py:20`). `applied` and `merge_failed` came with #286: the cluster holds the change and `main` does not yet, so the lock must hold.
 
@@ -173,9 +186,9 @@ One row is one unit of work. The worker claims a due row with `FOR UPDATE SKIP L
 
 | Column | What it holds |
 |---|---|
-| `kind` | One of `push_branch`, `open_pr`, `open_revert`, `pr_checks`, `apply`, `merge`, `git_cleanup`, `git_reconcile` (#286), `watch_sync`, `prune`, `approval_timeout`, `channel_notify`, `rejections_prune` (#302) (`HANDLERS`, `cmapi/src/cmapi/jobs/__init__.py`) |
+| `kind` | One of `push_branch`, `open_pr`, `open_revert`, `pr_checks`, `apply`, `merge`, `git_cleanup`, `git_reconcile` (#286), `watch_sync`, `prune`, `approval_timeout`, `channel_notify`, `rejections_prune` (#302), `operation_step` (#26) (`HANDLERS`, `cmapi/src/cmapi/jobs/__init__.py`) |
 | `request_id`, `cluster_id` | The request, and its cluster. `approval_timeout`, `git_reconcile` and `rejections_prune` have no request and no cluster. Each queues itself again, every hour, every 15 minutes and every day (`RECURRING`, `APPROVAL_TIMEOUT_EVERY`, `GIT_RECONCILE_EVERY`, `REJECTIONS_PRUNE_EVERY`) |
-| `payload` | Optional JSON. `channel_notify` has `kind`: `pending`, `approved`, `rejected` or `timeout`. `watch_sync` has `since` when `:retry` queued it. `open_revert` has `by`. `approval_timeout`, `git_reconcile` and `rejections_prune` have `every` |
+| `payload` | Optional JSON. `operation_step` has `kind` (`<operation>/<step>/<item>`, one pending job per step row), `operationId`, `step` and `item`. `channel_notify` has `kind`: `pending`, `approved`, `rejected` or `timeout`. `watch_sync` has `since` when `:retry` queued it. `open_revert` has `by`. `approval_timeout`, `git_reconcile` and `rejections_prune` have `every` |
 | `run_after` | The earliest time that a worker can claim the job. A retry moves it |
 | `attempts` | Added 1 at each claim. At 5 attempts (`MAX_ATTEMPTS`), a failed job closes. If its request is `approved` or `pr_open`, the request moves to `failed`. If its request is `merged` or `awaiting_prune`, the request moves to `sync_failed` (`Worker._record_failure`, `cmapi/src/cmapi/worker.py`) |
 | `last_error`, `locked_until`, `locked_by`, `lease_generation` | The last error (cut to 2000 characters), the end of the lease (300 seconds from the claim), the worker that holds it, and the fencing token |
@@ -215,6 +228,28 @@ Migration 0012 (#21) adds what a placement's hold needs before any request exist
 ### `capacity_snapshots`
 
 Migration 0012 (#21). One row is one scope of one cluster at `taken_at`, the end of an interval floored to `interval_seconds` (capacity.yaml `snapshotInterval`, 30 minutes by default): `cluster`, `zone:<name>` (the nodes' `topology.kubernetes.io/zone`) or `role:<worker|infra|master>` (`node-role.kubernetes.io/<role>`; a node with several role labels counts in each). `cpu` (cores) and `memory` (bytes) hold `capacity` and `allocatable` from the API's nodes, `requested`, `limits`, `usedAvg` and `usedPeak` from Thanos per node, `nodeUsedAvg` (not queried yet, null) and, on the cluster row, `quotaCommitted` from the watch's ledger. `pods` holds `allocatable` and `running`, `nodes` the counts of the nodes and their conditions, `storage` is null (not queried yet). `source` is `thanos` when capacity.yaml `usage.source` is thanos, else `api`, and then every figure only Thanos gives is null, never 0. `complete` is false, with `detail` saying why, when a query failed or warned, the nodes could not be listed, or Thanos's allocatable and the API's differ by more than 5%. The columns are docs/02's with `source` and `detail` added; like 0010's tables it is not partitioned by month (#705) and lives in the cmapi schema, since the worker runs the job in the embedded mode. The job deletes rows past 395 days.
+
+### `operations`
+
+Migration 0013 (#26). One row is one run of a template of `cmapi/src/cmapi/ops/templates/`. `parameters` are the run's, with
+the template's defaults. `engine` is the engine that runs it (`builtin`: the Argo Workflows and Tekton adapters are not built)
+and `run_name` its name there, the operation's own ID on the built-in engine. `phase` is `Pending`, `Running`, or a final
+`Succeeded`, `Failed` (a step failed, or a step after it never ran), `Error` (the engine failed) or `Stopped` (cancelled).
+`environments` is where the run acts, null for the whole instance: each read and the cancel check `operations:run` there.
+`started_by` is the starter's identity record with the roles and groups of the token that started it, the grant its steps act
+under (design.md, D3). `idempotency_key` and `idempotency_fingerprint` are the start's Idempotency-Key and a hash of its
+template and parameters, kept with the run. `cancel_requested_by` and `cancel_requested_at` say who stopped it. `report` is set
+when the run ends: each step's rows by phase, and each item that did not succeed or found something, with why.
+
+### `operation_steps`
+
+Migration 0013 (#26). One row is one step of a run, or one item of a fan-out step (`item` is the item's key, such as
+`CRC/payments-dev`; `''` for a step that is not fanned out). `cluster_id` is the item's cluster, for the per-cluster cap.
+`phase` is `Pending` (not started), `Running` (its job queued or running), `Waiting` (for a request, an import or a retry's
+backoff; its next job is queued for later), or a final `Succeeded`, `Skipped`, `Failed`, `Error` or `Stopped`. `attempts`
+counts the failed attempts the template's retry block retried; `last_error` is the last one. `inputs` is the item's value from
+the step that listed the items, and `outputs` what the step recorded: `requestId` of a request it opened, `outcome`, `note` and
+the step's own results (`items` of a step that fans another out).
 
 ## Planned adoption quota view (#26, #251; not built)
 
@@ -274,7 +309,7 @@ The figure is `docs/diagrams/data-model/source.html`, drawn to diagram-kit's `/v
 Written by `scripts/db-schema-doc.py` from the test database of the service suite (PostgreSQL 16 on `127.0.0.1:55432`, macOS, 2026-11-13; written again on 2026-11-23 for migrations `0008` (#592) and `0009` (#603), and on 2026-11-26 for `0011` (#62) and `0012` (#21)). The test `tests/service/test_data_model_doc.py` fails when this part differs from the database. To write it again: `CMAPI_DATABASE_URL=... python scripts/db-schema-doc.py`, and replace the text between the two marker lines.
 
 <!-- schema:begin -->
-Migration head: `0012`. Tables: 14.
+Migration head: `0013`. Tables: 16.
 
 ### `admin_switches`
 
@@ -544,6 +579,65 @@ Migration head: `0012`. Tables: 14.
 | `namespace_verdicts_pkey` | Primary key | `PRIMARY KEY (cluster_id, namespace, day, resource, verdict)` |
 | `idx_verdicts_cluster_day` | Index | `btree (cluster_id, day)` |
 | `idx_verdicts_day` | Index | `btree (day)` |
+
+### `operation_steps`
+
+| Column | Type | Null | Default |
+|---|---|---|---|
+| `operation_id` | varchar(40) | no |  |
+| `step` | varchar(80) | no |  |
+| `item` | varchar(253) | no | `''::character varying` |
+| `cluster_id` | varchar(63) | no | `''::character varying` |
+| `phase` | varchar(20) | no | `'Pending'::character varying` |
+| `attempts` | integer | no | `0` |
+| `inputs` | jsonb | yes |  |
+| `outputs` | jsonb | yes |  |
+| `last_error` | text | yes |  |
+| `started_at` | timestamptz | yes |  |
+| `finished_at` | timestamptz | yes |  |
+| `updated_at` | timestamptz | no | `now()` |
+
+| Constraint or index | Kind | Definition |
+|---|---|---|
+| `ck_opstep_attempts` | Check | `CHECK ((attempts >= 0))` |
+| `ck_opstep_finished` | Check | `CHECK (((finished_at IS NULL) = ((phase)::text = ANY ((ARRAY['Pending'::character varying, 'Running'::character varying, 'Waiting'::character varying])::text[]))))` |
+| `ck_opstep_phase` | Check | `CHECK (((phase)::text = ANY ((ARRAY['Pending'::character varying, 'Running'::character varying, 'Waiting'::character varying, 'Succeeded'::character varying, 'Skipped'::character varying, 'Failed'::character varying, 'Error'::character varying, 'Stopped'::character varying])::text[])))` |
+| `operation_steps_operation_id_fkey` | Foreign key | `FOREIGN KEY (operation_id) REFERENCES operations(operation_id)` |
+| `operation_steps_pkey` | Primary key | `PRIMARY KEY (operation_id, step, item)` |
+| `idx_opstep_active` | Index | `btree (phase, cluster_id) WHERE ((phase)::text = ANY ((ARRAY['Running'::character varying, 'Waiting'::character varying])::text[]))` |
+
+### `operations`
+
+| Column | Type | Null | Default |
+|---|---|---|---|
+| `operation_id` | varchar(40) | no |  |
+| `template` | varchar(80) | no |  |
+| `parameters` | jsonb | no |  |
+| `engine` | varchar(20) | no |  |
+| `run_name` | varchar(253) | no |  |
+| `phase` | varchar(20) | no | `'Pending'::character varying` |
+| `environments` | jsonb | yes |  |
+| `started_by_sub` | varchar(100) | no |  |
+| `started_by` | jsonb | no |  |
+| `idempotency_key` | varchar(100) | yes |  |
+| `idempotency_fingerprint` | varchar(64) | yes |  |
+| `cancel_requested_by` | varchar(100) | yes |  |
+| `cancel_requested_at` | timestamptz | yes |  |
+| `report` | jsonb | yes |  |
+| `started_at` | timestamptz | no | `now()` |
+| `updated_at` | timestamptz | no | `now()` |
+| `finished_at` | timestamptz | yes |  |
+
+| Constraint or index | Kind | Definition |
+|---|---|---|
+| `ck_op_cancel` | Check | `CHECK (((cancel_requested_at IS NULL) = (cancel_requested_by IS NULL)))` |
+| `ck_op_finished` | Check | `CHECK (((finished_at IS NULL) = ((phase)::text = ANY ((ARRAY['Pending'::character varying, 'Running'::character varying])::text[]))))` |
+| `ck_op_idempotency` | Check | `CHECK (((idempotency_key IS NULL) = (idempotency_fingerprint IS NULL)))` |
+| `ck_op_phase` | Check | `CHECK (((phase)::text = ANY ((ARRAY['Pending'::character varying, 'Running'::character varying, 'Succeeded'::character varying, 'Failed'::character varying, 'Error'::character varying, 'Stopped'::character varying])::text[])))` |
+| `operations_pkey` | Primary key | `PRIMARY KEY (operation_id)` |
+| `idx_op_active` | Index | `btree (phase) WHERE (finished_at IS NULL)` |
+| `idx_op_started` | Index | `btree (started_at)` |
+| `uq_op_idempotency` | Unique index | `btree (started_by_sub, idempotency_key) WHERE (idempotency_key IS NOT NULL)` |
 
 ### `policy_rejections`
 

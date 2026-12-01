@@ -1,0 +1,19 @@
+# docs/02, "Onboarding becomes shorter", and its template (config/operations/cluster-onboard.yaml). The steps that the build
+# has: wait-import (the baseline's import Secret appears and connects) and preflight (the import's checks). propose-registry
+# needs POST /api/v1/admin/clusters:propose and smoke-test a namespace made and removed, which are not built: each refuses with
+# its issue, after the steps before it ran. A cluster that clusters.yaml already names skips propose-registry and wait-request.
+# docs/02's onExit: cleanup is left out: the bootstrap left cluster-onboard for the baseline, so no step makes anything to
+# clean up.
+name: cluster-onboard
+description: Onboard a cluster whose baseline is applied - wait for its import, check it, propose its clusters.yaml entry.
+scope: new-cluster
+parameters:
+  - {name: cluster-id, type: string, required: true, description: "The ID the import Secret's cmapi.net/cluster-id names"}
+retry: {limit: 3, backoff: 30s, factor: 2}
+steps:
+  - {name: wait-import, timeout: 24h}
+  - {name: preflight, after: [wait-import]}
+  - {name: propose-registry, after: [preflight]}
+  - {name: wait-request, after: [propose-registry],
+     inputs: {request-id: "{{steps.propose-registry.outputs.request-id}}"}}
+  - {name: smoke-test, after: [wait-request], notBuilt: "#765"}
