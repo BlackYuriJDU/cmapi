@@ -185,11 +185,16 @@ class HostGitProvider:
     name = "host"
     BOT_NAME = "cmapi-git-bot"
     BOT_EMAIL = "cmapi-git-bot@noreply.invalid"
-    # Whether the host's own CI reports ci/kubeconform and ci/kyverno, as commit statuses. The worker then waits for them there.
+    # Whether the host's own CI reports ci/kubeconform and ci/kyverno (GitHub: the config repository's Actions jobs, #60). The
+    # worker then waits for them there and never posts them. The Gitea stand-in has no runner, so it keeps False.
     external_ci = False
-    # Whether the worker posts its checks as commit statuses. The Gitea stand-in protects main with them (tools/git_bootstrap.py);
-    # GitHub posts nothing unless host CI or git.postStatus is on (the arbitration of #286, row 11).
+    # Whether the worker posts its checks as commit statuses. The Gitea stand-in protects main with all three
+    # (tools/git_bootstrap.py); GitHub posts cmapi/check alone, with host CI or git.postStatus on (the arbitration of #286, row 11).
     post_statuses = True
+    # Whether the worker may post ci/kubeconform and ci/kyverno from its own validators when the host runs no CI. Only on the
+    # Gitea stand-in, whose protection can name a context but not who sets it. On GitHub never: a ci/* the bot's token posted is
+    # the worker vouching for itself (#60).
+    posts_ci = True
 
     def __init__(self, api_url: str, repository: str, token: str, *, default_branch: str = "main",
                  verify: ssl.SSLContext | str | bool = True, web_url: str | None = None, timeout: float = 20.0,
