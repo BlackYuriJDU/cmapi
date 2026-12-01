@@ -27,7 +27,8 @@ from typing import Any, Literal, Mapping
 
 from cmapi.core import kube_yaml
 from cmapi.core.clients.kube import BadResponse, ClusterUnreachable, KubeClient, KubeError
-from cmapi.core.plan_read import Difference, Getter, PlanRead, Unreadable, defaulted_limit, read_plan  # noqa: F401 (the API)
+from cmapi.core.plan_read import (Difference, Getter, PlanRead, Unreadable, defaulted_limit, read_plan,  # noqa: F401 (the API)
+                                  removed_objects)
 from cmapi.core.ports import AppStatus
 
 DeliveryMode = Literal["argocd", "gitops", "apply"]
@@ -97,14 +98,14 @@ class ApplyDelivery:
             self.client.apply(d)
         return len(docs)
 
-    def prune_objects(self, namespace: str, removed_files: Mapping[str, str]) -> int:
-        n = 0
-        for text in removed_files.values():
-            for d in kube_yaml.load_all(text):
-                if d["kind"] != "Namespace":
-                    self.client.delete(d["kind"], namespace, d["metadata"]["name"])
-                    n += 1
-        return n
+    def prune_objects(self, namespace: str, files: Mapping[str, str | None], previous: Mapping[str, str | None]) -> int:
+        """Delete each object the previous folder holds and the plan does not (removed_objects): per object, so one dropped
+        from a file that stays goes too, and one that moved to another file stays (#754). A delete of an object already
+        gone is a 404, which the client takes as done, so a :retry prunes again safely."""
+        removed = removed_objects(namespace, files, previous)
+        for kind, ns, name in removed:
+            self.client.delete(kind, ns, name)
+        return len(removed)
 
     def delete_namespace(self, namespace: str) -> None:
         self.client.delete("Namespace", None, namespace)

@@ -108,7 +108,7 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
     since = datetime.fromisoformat(retried) if retried else (row.merged_at or row.updated_at or datetime.now(timezone.utc))
     waited = (datetime.now(timezone.utc) - since).total_seconds()
     files = {p: t for p, t in row.plan["files"].items() if t is not None}
-    removed = {p: row.plan["prev"][p] for p, t in row.plan["files"].items() if t is None and p in row.plan.get("prev", {})}
+    previous = row.plan.get("prev") or {}
     mode = _mode(ctx, row.cluster_id)
     if row.action == "delete":
         if row.status == S.MERGED.value:
@@ -144,21 +144,7 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
                     return _refuse(repo, jobs, row, job, f"{row.namespace} exists on the cluster and cmapi does not manage it; nothing applied")
             jobs.fence()
             n = d.apply_folder(writes)
-            if removed:
-                from cmapi.core import kube_yaml
-
-                # A file rename removes a path, not the Kubernetes objects retained in another file.
-                def identity(doc):
-                    meta = doc["metadata"]
-                    return doc["kind"], meta.get("namespace", row.namespace), meta["name"]
-
-                retained = {identity(doc) for text in files.values() for doc in kube_yaml.load_all(text)}
-                obsolete = {}
-                for path, text in removed.items():
-                    docs = [doc for doc in kube_yaml.load_all(text) if identity(doc) not in retained]
-                    if docs:
-                        obsolete[path] = kube_yaml.dump_all(docs, sort_keys=False)
-                d.prune_objects(row.namespace, obsolete)
+            d.prune_objects(row.namespace, files, previous)
             repo.event(row, "applied", "cmapi-deliverer", f"server-side applied {n} objects from Git {row.merge_sha[:8] if row.merge_sha else 'main'}")
         elif mode == "gitops":
             # Whatever applies the folder applies main: a folder that is not the plan cannot reach the cluster as approved,
@@ -183,11 +169,10 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
             # A merged request with no merge sha has nothing to compare: it fails closed, not open.
             if not row.merge_sha or not any(ctx.git.contains(r, row.merge_sha) for r in observed):
                 raise _NotYet(f"Argo CD compared {sorted(r[:8] for r in observed)}, none holding {(row.merge_sha or 'an unknown merge')[:8]}")
-            waiting = not_synced(app, files, row.plan.get("prev") or {})
+            waiting = not_synced(app, files, previous)
             if waiting:
                 raise _NotYet(f"Argo CD reports {waiting[:3]}")
         cache = _reader_cache(ctx, row.cluster_id)
-        previous = row.plan.get("prev") or {}
         if mode == "gitops":
             found = read_plan(_live(cache), row.namespace, files, previous, **_rules(ctx))
             if not found.ok:
