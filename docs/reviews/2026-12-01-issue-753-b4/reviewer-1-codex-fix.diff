@@ -1,0 +1,92 @@
+diff --git a/cmapi/src/cmapi/core/clients/kube.py b/cmapi/src/cmapi/core/clients/kube.py
+--- a/cmapi/src/cmapi/core/clients/kube.py
++++ b/cmapi/src/cmapi/core/clients/kube.py
+@@ -335,7 +335,22 @@
+         return out
+ 
+     def get_object(self, kind: str, namespace: str | None, name: str) -> dict[str, Any] | None:
+-        return self.get(f"{resource_path(kind, namespace)}/{name}")
++        collection = resource_path(kind, namespace)
++        path = f"{collection}/{name}"
++        r = self._request("GET", path)
++        if r.status_code == 404:
++            # A proxy or a missing API route can also answer 404. Only a named
++            # Kubernetes NotFound establishes that the object itself is gone.
++            status = self._object(r, path)
++            details = status.get("details")
++            if (status.get("kind") == "Status" and status.get("reason") == "NotFound"
++                    and isinstance(details, dict) and details.get("name") == name
++                    and details.get("kind") == collection.rsplit("/", 1)[-1]):
++                return None
++            raise BadResponse(path, 404, "no NotFound status for the requested object")
++        if r.status_code >= 400:
++            raise self._error(r.status_code, path, r.text)
++        return self._object(r, path)
+ 
+     def watch(self, kind: str, resource_version: str, timeout_seconds: int = 300) -> Iterator[dict[str, Any]]:
+         path, _ = RESOURCES[kind]
+diff --git a/cmapi/src/cmapi/core/sync.py b/cmapi/src/cmapi/core/sync.py
+--- a/cmapi/src/cmapi/core/sync.py
++++ b/cmapi/src/cmapi/core/sync.py
+@@ -69,7 +69,10 @@
+         d = raw.get("delivery") or {}
+         s = raw.get("syncSignal") or {}
+         argocd, flux = d.get("argocd") or {}, d.get("flux") or {}
+-        return cls(mode=d.get("mode", "argocd"), poll_seconds=_seconds(s.get("pollInterval", "30s")),
++        poll_seconds = _seconds(s.get("pollInterval", "30s"))
++        if poll_seconds < 1:
++            raise ValueError("integrations.yaml: syncSignal.pollInterval must be at least one second")
++        return cls(mode=d.get("mode", "argocd"), poll_seconds=poll_seconds,
+                    sync_timeout_seconds=_seconds(d.get("syncTimeout", "30m")),
+                    argocd_namespace=argocd.get("namespace", "openshift-gitops"),
+                    argocd_root_application=argocd.get("rootApplication", "cluster-configs-{clusterId}"),
+diff --git a/cmapi/tests/service/test_confirming_reader_review_773.py b/cmapi/tests/service/test_confirming_reader_review_773.py
+new file mode 100644
+--- /dev/null
++++ b/cmapi/tests/service/test_confirming_reader_review_773.py
+@@ -0,0 +1,45 @@
++"""Regression tests for the live reader and the interval between confirmation attempts."""
++from contextlib import closing
++from functools import partial
++
++import httpx
++import pytest
++
++from cmapi.core.clients.kube import KubeClient
++from cmapi.core.plan_read import read_plan
++from cmapi.core.sync import DeliveryConfig
++from cmapi.jobs.watch_sync import _live
++
++
++@pytest.mark.parametrize("reply,absent", [
++    (httpx.Response(404, text="route unavailable"), False),
++    (httpx.Response(404, json={"kind": "Status", "reason": "NotFound"}), False),
++    (httpx.Response(404, json={"kind": "Status", "reason": "NotFound",
++                               "details": {"name": "old", "kind": "limitranges"}}), True),
++], ids=["proxy", "missing-route", "missing-object"])
++def test_only_a_named_not_found_confirms_removal(monkeypatch, reply, absent):
++    previous = {"old.yaml": "kind: LimitRange\nmetadata: {name: old, namespace: team}"}
++
++    def answer(request):
++        assert request.method == "GET"
++        assert request.url.path == "/api/v1/namespaces/team/limitranges/old"
++        assert not request.url.query
++        return reply
++
++    monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(answer)))
++    with closing(KubeClient("C", "https://cluster.invalid", "test")) as reader:
++        found = read_plan(_live(reader), "team", {}, previous)
++    assert found.ok is absent
++    if not absent:
++        difference, = found.differences
++        assert (difference.object, difference.plan, difference.removal) == ("LimitRange/old", "readable", False)
++
++
++@pytest.mark.parametrize("interval", ["0s", -1])
++def test_poll_interval_must_delay_the_next_confirmation(interval):
++    with pytest.raises(ValueError, match="syncSignal.pollInterval"):
++        DeliveryConfig.from_integrations({"syncSignal": {"pollInterval": interval}})
++
++
++def test_one_second_is_a_valid_poll_interval():
++    assert DeliveryConfig.from_integrations({"syncSignal": {"pollInterval": "1s"}}).poll_seconds == 1

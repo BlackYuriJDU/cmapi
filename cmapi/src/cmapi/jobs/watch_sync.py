@@ -65,19 +65,21 @@ ACTOR = {"apply": "cmapi-deliverer", "argocd": "argocd", "gitops": "gitops"}
 _LISTED = ("ServiceAccount", "RoleBinding")
 
 
-def _live(cache):
-    """read_plan's Getter on a watch cache: the cached object, else a direct read of the reader. A read of one object that
-    fails is Unreadable, never an absence; a cluster that cannot be read raises ClusterUnreachable, a wait (#751, D2)."""
+def _live(reader):
+    """read_plan's Getter on the cluster's reader: every object read live from the API server, never from the watch cache
+    (#753 B4; the owner, 2026-12-01). A watch that missed an event serves the old object until its next relist, so a cache
+    hit could confirm a cluster that no longer matches the plan. A get or list with no resourceVersion is "Most Recent":
+    "The returned data must be consistent" (Kubernetes, API concepts, "Semantics for get and list").
+
+    A read of one object that fails is Unreadable, never an absence; a cluster that cannot be read raises ClusterUnreachable,
+    a wait (#751, D2)."""
     def get(kind: str, ns: str | None, name: str):
-        hit = cache.get(kind, ns, name) if kind in cache.kinds else None
-        if hit is not None:
-            return hit
         try:
             if kind in _LISTED:
                 # One list of the namespace, unpaged: without `limit` the API server answers in one response.
-                return next((o for o in cache.client.list(kind, namespace=ns)["items"]
+                return next((o for o in reader.list(kind, namespace=ns)["items"]
                              if (o.get("metadata") or {}).get("name") == name), None)
-            return cache.client.get_object(kind, ns, name)
+            return reader.get_object(kind, ns, name)
         except (KubeError, BadResponse, KeyError) as exc:       # KeyError: a kind the reader has no path for (RESOURCES)
             raise Unreadable(str(exc) or type(exc).__name__) from exc
     return get
@@ -90,7 +92,8 @@ def _rules(ctx: AppContext) -> dict:
 
 
 def _reader_cache(ctx: AppContext, cluster_id: str):
-    """The watch cache; a cluster whose import is not connected is something to wait for, not a job failure."""
+    """The watch cache, whose `client` is the cluster's reader; a cluster whose import is not connected is something to wait
+    for, not a job failure."""
     try:
         return ctx.registry.cache(cluster_id)
     except Problem as exc:
@@ -174,12 +177,12 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
                 raise _NotYet(f"Argo CD reports {waiting[:3]}")
         cache = _reader_cache(ctx, row.cluster_id)
         if mode == "gitops":
-            found = read_plan(_live(cache), row.namespace, files, previous, **_rules(ctx))
+            found = read_plan(_live(cache.client), row.namespace, files, previous, **_rules(ctx))
             if not found.ok:
                 raise _Differs(found, deliverer_signal(cache.client, ctx.delivery, row.cluster_id, row.namespace))
             why = found.summary()
         else:
-            ok, why = confirmed_by_read(_live(cache), row.namespace, files, previous, **_rules(ctx))
+            ok, why = confirmed_by_read(_live(cache.client), row.namespace, files, previous, **_rules(ctx))
             if not ok:
                 raise _NotYet(why)
     except (ApplyRefused, PruneRefused) as exc:           # nothing written, or applied and nothing deleted
@@ -246,7 +249,7 @@ def _prune_change(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: J
             jobs.done(job)
             return
         cache = _reader_cache(ctx, row.cluster_id)
-        found = read_plan(_live(cache), row.namespace, files, row.plan.get("prev") or {}, **_rules(ctx))
+        found = read_plan(_live(cache.client), row.namespace, files, row.plan.get("prev") or {}, **_rules(ctx))
     except (_NotYet, ClusterUnreachable, GitUnavailable) as exc:
         _cannot_read(ctx, repo, jobs, row, job, f"{type(exc).__name__}: {exc}")
         return
