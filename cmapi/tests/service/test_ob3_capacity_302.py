@@ -89,6 +89,7 @@ def test_the_example_and_deployed_capacity_and_clusters_files_still_load(tmp_pat
         f.write_text(cm["data"]["clusters.yaml"])
         assert load_policies(f, {"dev", "rnd"})
     assert load_policies(ROOT / "examples/local/config/clusters.yaml", {"dev", "rnd"})
+    assert load_policies(ROOT / "examples/config/clusters.yaml", {"prod"})
 
 
 @pytest.mark.parametrize("size, why", [
