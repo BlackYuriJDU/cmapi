@@ -98,14 +98,15 @@ def _outside(namespace: str, kind: Any, ns: str | None, name: Any) -> str | None
     A request acts in its own namespace only, and on exactly the object named. A folder is whatever Git held, and the
     deliverer may write and delete in every managed namespace, so the namespace and the name are checked here, never taken
     on trust from a document. Kubernetes refuses ".", ".." and a name with "/" or "%" (apimachinery,
-    IsValidPathSegmentName), and the HTTP client resolves "..", so serviceaccounts/.. would be the Namespace itself."""
+    IsValidPathSegmentName), and the HTTP client resolves "..", so serviceaccounts/.. would be the Namespace itself. An
+    empty name is the collection: the API server trims the trailing "/" (apiserver requestinfo.go, splitPath)."""
     if not isinstance(kind, str) or kind not in RESOURCES:
         return f"{kind}/{name}: cmapi has no API path for {kind}"
     if ns != namespace:
         return f"{kind}/{name} names namespace {ns}, not the request's {namespace}"
     if not RESOURCES[kind][1]:
         return f"{kind}/{name}: {kind} is not a namespaced kind"
-    if not isinstance(name, str) or name in (".", "..") or "/" in name or "%" in name:
+    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "%" in name:
         return f"{kind} name {name!r} is not one URL path segment"
     return None
 
@@ -124,11 +125,14 @@ def scoped_documents(files: Mapping[str, str], namespace: str) -> list[dict[str,
         docs.extend(kube_yaml.load_all(text))
     out: list[dict[str, Any]] = []
     for d in docs:
-        kind, meta = d.get("kind"), d.get("metadata") or {}
+        kind, meta = d.get("kind"), d.get("metadata")
+        if not isinstance(meta, dict):
+            raise ApplyRefused(f"nothing applied: {kind} metadata must be an object")
         if kind == "Namespace":
             why = None if meta.get("name") == namespace else f"Namespace/{meta.get('name')} is not the request's {namespace}"
         else:
-            why = _outside(namespace, kind, meta.get("namespace") or namespace, meta.get("name"))
+            ns = meta.get("namespace")          # unset only when missing, null or "", as the API server reads it (checkName)
+            why = _outside(namespace, kind, namespace if ns is None or ns == "" else ns, meta.get("name"))
         if why:
             raise ApplyRefused(f"nothing applied: {why}")
         out.append(d if kind == "Namespace" else {**d, "metadata": {**meta, "namespace": namespace}})

@@ -65,7 +65,7 @@ reference app, has no cluster client, and is unchanged.
 
 ## Tests
 
-`cmapi/tests/service/test_apply_write_scope_756.py` has 13 tests:
+`cmapi/tests/service/test_apply_write_scope_756.py` had 13 tests at first; after review it has 8 (see "Review" below):
 
 - reviewer 2's eight, with the no-namespace case changed to expect a write into the request's namespace;
 - two PostgreSQL tests of both apply paths (`pr` and `merged`) for the no-namespace case;
@@ -88,3 +88,31 @@ cluster behaviour comes from `FakeKube` and a `Mock` client. Logs are in `wt-756
 | The touched and apply, delivery, deliverer-grants and gitops files (11) | 150 passed |
 | `tests/core`, `venv-ref` | 1002 passed, 117 skipped |
 | `scripts/doc-citations.py --check` | 0 problems, after `--relocate` moved 15 citations of `docs/21` (the hoisted `quote` import), each target read, then `--write` |
+
+## Review and the coordinator's rulings (2026-11-30)
+
+**Reviewers:**
+- **Reviewer 1:** Codex gpt-6.2-astra xhigh (`review/reviewer-1-codex.md`).
+- **Reviewer 2:** Opus 5.5 high, on PostgreSQL (`review/reviewer-2-opus.md`).
+
+Fable wrote the base patch, so it did not review.
+
+| Finding | Ruling |
+|---|---|
+| Medium: an empty object name (with `generateName`) passed the preflight. Both paths wrote 5 objects and then `LimitRange/payments-dev/`, and ended `synced` | **Fixed**: refused before any write. The PR path ends `failed` with no `apply_started`; the merged path ends `sync_failed` |
+| Low, new in #759: a falsy namespace (`false`, `0`) was rewritten into the request namespace | **Fixed**: refused |
+| Low: non-object metadata | **Fixed** in `sync.py`. Through the API the renderer crashes first with a 500, which predates #759 and goes to #753 |
+
+**Reviewer 2's search for other routes found none.** Each case is now a test, refused before any write:
+- lookalike spellings: case, a trailing space, U+2010 and a zero-width space, on PostgreSQL through both paths;
+- a List with items from another namespace;
+- ClusterRole, ClusterRoleBinding, CRD and PriorityClass;
+- a Namespace object with a different name;
+- `generateName` with no name.
+
+**Retracted by reviewer 2:** the hypothesis that an empty-name prune becomes a deletecollection. `plan_read._docs` drops unnamed objects, and the deliverer has no `deletecollection` verb.
+
+**Runs (reviewer 2):**
+- the final test file on unmodified head: 8 failed, which are exactly the new regressions, and 25 passed;
+- a fresh export with `-F0`: 127 of 127 on 10 files;
+- `tests/core`: 1002 passed.

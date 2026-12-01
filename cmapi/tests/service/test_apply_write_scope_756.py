@@ -15,6 +15,7 @@ changed by the coordinator's ruling: written into the request's namespace, not r
 """
 from __future__ import annotations
 
+import re
 from unittest.mock import Mock
 
 import pytest
@@ -85,6 +86,25 @@ def test_a_kept_object_that_names_no_namespace_is_written_in_the_request_namespa
     assert v["status"] == "synced", [(e["event"], e["note"]) for e in v["events"]][-3:]
 
 
+@pytest.mark.parametrize(("path", "ends"), [("pr", "failed"), ("merged", "sync_failed")])
+def test_a_kept_object_with_an_empty_name_refuses_the_apply_before_the_first_write(world, path, ends):
+    """Reviewer 2 of #759: `name: ""` with a generateName passed the preflight, and both paths wrote five objects before it.
+    On the wire it is a PATCH of the collection path (.../limitranges/), which the API server reads without the trailing "/"."""
+    client, ctx, git, kube, validator, keys = world
+    kept = limits("")
+    kept["metadata"]["generateName"] = "team-limits-"
+    rid = change_with_a_kept_limit_range(world, path, kept)
+    before = len(kube.applied)
+    run_jobs(ctx)
+
+    assert kube.applied[before:] == [], "refused whole, before the first write"
+    v = status(client, keys, rid)
+    assert v["status"] == ends, [(e["event"], e["note"]) for e in v["events"]][-3:]
+    assert any("nothing applied: LimitRange name '' is not one URL path segment" in (e["note"] or "") for e in v["events"])
+    if path == "pr":
+        assert not any(e["event"] == "apply_started" for e in v["events"]), "refused before the apply started"
+
+
 def test_a_document_that_names_no_namespace_is_written_with_the_request_namespace():
     client = Mock()
     files = {"namespace.yaml": yaml.safe_dump({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "payments-dev"}}),
@@ -95,6 +115,15 @@ def test_a_document_that_names_no_namespace_is_written_with_the_request_namespac
         ("Namespace", None, "payments-dev"), ("LimitRange", "payments-dev", "ours"), ("LimitRange", "payments-dev", "nowhere")]
 
 
+@pytest.mark.parametrize("metadata", [{"name": "nowhere"}, {"name": "nowhere", "namespace": ""},
+                                      {"name": "nowhere", "namespace": None}])
+def test_each_unset_namespace_is_written_in_the_request_namespace(metadata):
+    """Unset as the API server reads it (checkName: len(objNamespace) > 0), and null; any other value is compared."""
+    client = Mock()
+    ApplyDelivery(client).apply_folder({"limits.yaml": yaml.safe_dump({**limits("x"), "metadata": metadata})}, "payments-dev")
+    assert client.apply.call_args.args[0]["metadata"] == {"name": "nowhere", "namespace": "payments-dev"}
+
+
 @pytest.mark.parametrize(("candidate", "reason"), [
     (limits("theirs", "other-team"), "names namespace other-team"),
     ({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other-team"}}, "Namespace/other-team is not the request's"),
@@ -102,6 +131,18 @@ def test_a_document_that_names_no_namespace_is_written_with_the_request_namespac
     ({**limits("settings"), "kind": "ConfigMap"}, "cmapi has no API path for ConfigMap"),
     (limits("..", "payments-dev"), "not one URL path segment"),
     (limits("a/b", "payments-dev"), "not one URL path segment"),
+    # Reviewers of #759: a lookalike spelling, a List, a cluster-scoped kind, a generated or empty name, a malformed identity.
+    *((limits("theirs", ns), f"names namespace {ns}, not") for ns in ("Payments-dev", "payments-dev ", "payments\u2010dev")),
+    ({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": ""}, "items": [limits("theirs", "other-team")]},
+     "cmapi has no API path for List"),
+    *(({**limits("x"), "kind": kind}, f"cmapi has no API path for {kind}")
+      for kind in ("ClusterRole", "ClusterRoleBinding", "CustomResourceDefinition", "PriorityClass")),
+    ({"apiVersion": "v1", "kind": "LimitRange", "metadata": {"generateName": "team-limits-"}}, "name None is not one URL"),
+    ({"apiVersion": "v1", "kind": "LimitRange", "metadata": {"name": "", "generateName": "team-limits-"}},
+     "name '' is not one URL path segment"),
+    *(({**limits("x"), "metadata": {"name": "theirs", "namespace": value}}, re.escape(f"names namespace {value}, not"))
+      for value in (False, 0, [], {})),
+    ({**limits("x"), "metadata": ["theirs"]}, "LimitRange metadata must be an object"),
 ])
 def test_an_unsafe_document_refuses_the_whole_apply_before_the_first_write(candidate, reason):
     client = Mock()
