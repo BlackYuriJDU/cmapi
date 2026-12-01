@@ -18,7 +18,7 @@ from cmapi.core.git.base import GitUnavailable, as_plan
 from cmapi.core.lifecycle import Event as E, State as S
 from cmapi.core.observability import LEAD_TIME, log
 from cmapi.core.render.manifests import folder
-from cmapi.core.sync import (ApplyDelivery, ArgoCdSignal, PlanRead, PruneRefused, Unreadable, application_name,
+from cmapi.core.sync import (ApplyDelivery, ApplyRefused, ArgoCdSignal, PlanRead, PruneRefused, Unreadable, application_name,
                              confirmed_by_read, deliverer_signal, not_synced, read_plan)
 from cmapi.jobs.delivery import ADOPTION_STALE, adoption_stored, adoption_writes
 
@@ -143,7 +143,7 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
                     # The plan-time check is hours old by now. Server-side apply with force would take it over.
                     return _refuse(repo, jobs, row, job, f"{row.namespace} exists on the cluster and cmapi does not manage it; nothing applied")
             jobs.fence()
-            n = d.apply_folder(writes)
+            n = d.apply_folder(writes, row.namespace)
             d.prune_objects(row.namespace, files, previous)
             repo.event(row, "applied", "cmapi-deliverer", f"server-side applied {n} objects from Git {row.merge_sha[:8] if row.merge_sha else 'main'}")
         elif mode == "gitops":
@@ -182,7 +182,7 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
             ok, why = confirmed_by_read(_live(cache), row.namespace, files, previous, **_rules(ctx))
             if not ok:
                 raise _NotYet(why)
-    except PruneRefused as exc:                           # the plan is applied and nothing was deleted
+    except (ApplyRefused, PruneRefused) as exc:           # nothing written, or applied and nothing deleted
         return _refuse(repo, jobs, row, job, str(exc))
     except (_NotYet, ClusterUnreachable, KubeError, BadResponse, GitUnavailable) as exc:
         # BadResponse: an answer that is not JSON (a proxy's page, #419) is the cluster's answer for now, a wait as an

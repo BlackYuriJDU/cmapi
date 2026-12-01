@@ -19,6 +19,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping
+from urllib.parse import quote
 
 import httpx
 
@@ -356,15 +357,14 @@ class KubeClient:
     def apply(self, doc: Mapping[str, Any], field_manager: str = APPLY_FIELD_MANAGER) -> dict[str, Any]:
         kind, meta = doc["kind"], doc["metadata"]
         path = resource_path(kind, meta.get("namespace"))
-        r = self._request("PATCH", f"{path}/{meta['name']}", params={"fieldManager": field_manager, "force": "true"},
+        # Quoted as in delete: httpx would read a "#" or "?" in the name as a fragment or a query, and write another object.
+        r = self._request("PATCH", f"{path}/{quote(meta['name'], safe='')}", params={"fieldManager": field_manager, "force": "true"},
                           content=json.dumps(doc), headers={"Content-Type": "application/apply-patch+yaml"})
         if r.status_code >= 400:
             raise self._error(r.status_code, path, r.text)
         return self._object(r, path)
 
     def delete(self, kind: str, namespace: str | None, name: str) -> None:
-        from urllib.parse import quote
-
         path = resource_path(kind, namespace)
         # Quoted: httpx reads "#" and "?" in a name as the start of a fragment or a query, and would delete another object.
         r = self._request("DELETE", f"{path}/{quote(name, safe='')}")

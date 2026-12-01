@@ -88,16 +88,67 @@ class PruneRefused(ValueError):
     """An object the plan removes that the request may not delete. Nothing was deleted, and no retry can change that."""
 
 
+class ApplyRefused(ValueError):
+    """A document of the plan that the request may not write. Nothing was written, and no retry can change that."""
+
+
+def _outside(namespace: str, kind: Any, ns: str | None, name: Any) -> str | None:
+    """Why the request for `namespace` may not write or delete this object, or None when it may.
+
+    A request acts in its own namespace only, and on exactly the object named. A folder is whatever Git held, and the
+    deliverer may write and delete in every managed namespace, so the namespace and the name are checked here, never taken
+    on trust from a document. Kubernetes refuses ".", ".." and a name with "/" or "%" (apimachinery,
+    IsValidPathSegmentName), and the HTTP client resolves "..", so serviceaccounts/.. would be the Namespace itself. An
+    empty name is the collection: the API server trims the trailing "/" (apiserver requestinfo.go, splitPath)."""
+    if not isinstance(kind, str) or kind not in RESOURCES:
+        return f"{kind}/{name}: cmapi has no API path for {kind}"
+    if ns != namespace:
+        return f"{kind}/{name} names namespace {ns}, not the request's {namespace}"
+    if not RESOURCES[kind][1]:
+        return f"{kind}/{name}: {kind} is not a namespaced kind"
+    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "%" in name:
+        return f"{kind} name {name!r} is not one URL path segment"
+    return None
+
+
+def scoped_documents(files: Mapping[str, str], namespace: str) -> list[dict[str, Any]]:
+    """The documents of a folder that apply writes, the Namespace first, each in the request's namespace. ApplyRefused,
+    before anything is written, when one is not the request's Namespace or an object in it (_outside).
+
+    The renderer keeps each ResourceQuota and LimitRange that is not cmapi's own as Git holds it (D9), so the plan can hold
+    a document that a person wrote. A namespaced document that names no namespace is the request's, as the read takes it
+    (plan_read._identity) and as `kubectl apply -n` does (cli-runtime RequireNamespace: it "will either set a namespace if
+    none is provided ... or if the namespace is set and does not match the provided value, returns an error"). Each is
+    written with metadata.namespace set, so the URL and the body name the same namespace."""
+    docs: list[dict[str, Any]] = []
+    for _, text in sorted(files.items(), key=lambda kv: not kv[0].endswith("namespace.yaml")):
+        docs.extend(kube_yaml.load_all(text))
+    out: list[dict[str, Any]] = []
+    for d in docs:
+        kind, meta = d.get("kind"), d.get("metadata")
+        if not isinstance(meta, dict):
+            raise ApplyRefused(f"nothing applied: {kind} metadata must be an object")
+        if kind == "Namespace":
+            why = None if meta.get("name") == namespace else f"Namespace/{meta.get('name')} is not the request's {namespace}"
+        else:
+            ns = meta.get("namespace")          # unset only when missing, null or "", as the API server reads it (checkName)
+            why = _outside(namespace, kind, namespace if ns is None or ns == "" else ns, meta.get("name"))
+        if why:
+            raise ApplyRefused(f"nothing applied: {why}")
+        out.append(d if kind == "Namespace" else {**d, "metadata": {**meta, "namespace": namespace}})
+    return out
+
+
 class ApplyDelivery:
     """Server-side apply of one namespace folder with the deliverer identity."""
 
     def __init__(self, client: KubeClient):
         self.client = client
 
-    def apply_folder(self, files: Mapping[str, str]) -> int:
-        docs: list[dict[str, Any]] = []
-        for path, text in sorted(files.items(), key=lambda kv: not kv[0].endswith("namespace.yaml")):
-            docs.extend(kube_yaml.load_all(text))
+    def apply_folder(self, files: Mapping[str, str], namespace: str) -> int:
+        """Apply each document of the folder in the request's namespace (scoped_documents): one that is not refuses the
+        whole apply before the first write (ApplyRefused, #756)."""
+        docs = scoped_documents(files, namespace)
         for d in docs:
             self.client.apply(d)
         return len(docs)
@@ -105,21 +156,14 @@ class ApplyDelivery:
     def prune_objects(self, namespace: str, files: Mapping[str, str | None], previous: Mapping[str, str | None]) -> int:
         """Delete each object the previous folder holds and the plan does not (removed_objects): per object, so one dropped
         from a file that stays goes too, and one that moved to another file stays (#754). A delete of an object already
-        gone is a 404, which the client takes as done, so a :retry prunes again safely.
-
-        A request deletes in its own namespace only, and exactly the object named. The previous folder is whatever Git held,
-        and the deliverer may delete in every managed namespace, so every removal is checked before the first delete
-        (PruneRefused): none names another namespace or a cluster-scoped kind, and each name is one URL path segment.
-        Kubernetes refuses ".", ".." and a name with "/" or "%" (apimachinery, IsValidPathSegmentName), and the HTTP client
-        resolves "..", so serviceaccounts/.. would be the Namespace itself."""
+        gone is a 404, which the client takes as done, so a :retry prunes again safely. Every removal is checked before the
+        first delete (PruneRefused): each is an object in the request's own namespace (_outside), and each delete uses the
+        request's namespace, never the document's."""
         removed = removed_objects(namespace, files, previous)
         for kind, ns, name in removed:
-            if ns != namespace:
-                raise PruneRefused(f"nothing pruned: {kind}/{name} names namespace {ns}, not the request's {namespace}")
-            if not RESOURCES[kind][1]:
-                raise PruneRefused(f"nothing pruned: {kind}/{name}: {kind} is not a namespaced kind")
-            if not isinstance(name, str) or name in (".", "..") or "/" in name or "%" in name:
-                raise PruneRefused(f"nothing pruned: {kind} name {name!r} is not one URL path segment")
+            why = _outside(namespace, kind, ns, name)
+            if why:
+                raise PruneRefused(f"nothing pruned: {why}")
         for kind, _, name in removed:
             self.client.delete(kind, namespace, name)
         return len(removed)
