@@ -741,8 +741,14 @@ class TierCatalog:
         adopted quota without requests.cpu, moved to a tier). A short name (`cpu`, `memory`) is read with its long one,
         the smaller of the two (binding_hard). A change that removes a bound, keeps it or raises it lowers nothing. Only
         a lowered key can newly fall below what the pods request, so only a change with one reads their use
-        (Pipeline.quota_used). This is for the use alone: compare's delta and percent still count an absent key as 0."""
+        (Pipeline.quota_used). This is for the use alone: compare's delta and percent still count an absent key as 0.
+
+        A first quota lowers nothing: when Git bounds no sizable key at all, the change sets the namespace's first quota,
+        which reads no usage and adds no approver (docs/01, "Thanos on onboarding": "Never queried while creating a
+        namespace or setting its first quota"; the #710 review, tests/service/test_first_quota_usage.py)."""
         old, new = binding_hard(current_hard), binding_hard(new_hard)
+        if not any(_long_name(k) in old for k in self.sizable):
+            return []
         return [k for k in self.sizable
                 if (key := _long_name(k)) in new and (key not in old or qty(new[key]) < qty(old[key]))]
 

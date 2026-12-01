@@ -123,7 +123,8 @@ def test_tighter_alias_in_the_target_is_a_decrease(cat, key, short, old, tighter
     ({"requests.cpu": "2", "pods": "20"}, {"requests.cpu": "1", "pods": "20"}, ["requests.cpu"]),
     ({"requests.cpu": "2", "pods": "20"}, {"requests.cpu": "2", "pods": "30"}, []),          # kept and raised
     ({"requests.cpu": "2", "pods": "20"}, {"pods": "20"}, []),                               # a bound removed
-    ({}, {"requests.cpu": "1", "pods": "20"}, ["requests.cpu", "pods"]),                     # no bound in Git is no limit
+    ({}, {"requests.cpu": "1", "pods": "20"}, []),                                           # a first quota (docs/01, #710)
+    ({"services.nodeports": "0"}, {"requests.cpu": "1", "pods": "20"}, []),                  # ... beside a quota of other keys
     ({"pods": "20"}, {"requests.cpu": "1", "pods": "20"}, ["requests.cpu"]),                 # an adopted quota gains a bound
     ({"pods": "20"}, {"cpu": "1", "pods": "20"}, ["requests.cpu"]),                          # ... by its short name
     ({"requests.memory": "4Gi"}, {"requests.memory": "4Gi", "memory": "1Gi"}, ["requests.memory"]),   # a tighter short name
