@@ -25,7 +25,7 @@ from cmapi.core.adoption import (ADOPT_PERMISSION, INSTANCE_LABEL, SYNC_OPTIONS_
                                  snapshot_hash, standing, unmanaged_phrase)
 from cmapi.core.approvals import BEYOND_FACTS, ApprovalLedger, Requirement
 from cmapi.core.capacity_backend import CapacityHold, SimulatedCapacity, capacity_exceeded
-from cmapi.core.capacity_ledger import REQUEST_KEYS, binding_hard, nano_units, quota_facts, totals_of
+from cmapi.core.capacity_ledger import REQUEST_KEYS, binding_hard, is_scoped, nano_units, quota_facts, totals_of
 from cmapi.core.clients.kube import BadResponse, ClusterUnreachable, KubeError
 from cmapi.core.config import InstanceConfig, environment_not_served
 from cmapi.core.db.models import ChangeRequestRow
@@ -472,7 +472,7 @@ class Pipeline:
             # quotaIncreasePct over what Git holds; none held is a write from nothing, 100% on each key (compare). tierChange
             # is from the tier that Git's Namespace names; one that names none and is not moved is rendered on `tier`.
             facts.update(self.cfg.tiers.compare(env, old_tier if old_tier or moved else tier, old_hard, tier, hard,
-                                                self.quota_used(cluster_id, ns, old_rq)).facts())
+                                                self._use_if_lowered(cluster_id, ns, old_rq, old_hard, hard)).facts())
         # Beyond the tier: each overridable value that differs from the tier and from the value that Git holds. A value that
         # was approved before is not beyond the tier again.
         beyond = {k: v for k, v in self.cfg.tiers.beyond(env, tier, hard, limit_range).items()
@@ -834,7 +834,9 @@ class Pipeline:
     def submit(self, who: Identity, plan: Plan, repo: RequestRepo, jobs: JobRepo, *, idempotency_key: str | None,
                body_fingerprint: str, justification: str | None) -> ChangeRequestRow:
         rid = repo.next_id()              # takes the day's advisory lock: submits are serial from here to the commit
-        decide_again = plan.action != "delete" and bool(plan.facts.get("team"))
+        # A delete too: the expired-namespace policy approves one, and the team's daily allowance is a guard that no policy
+        # switches off (docs/01). Any other delete falls back on the guard "delete" first, as when it was planned.
+        decide_again = bool(plan.facts.get("team"))
         if plan.hold is not None:
             # The cluster as it is now, under its lock, with every hold taken since the plan (#62): what the rules decide on.
             # A request that no longer fits is refused here and nothing is recorded.
@@ -930,8 +932,8 @@ class Pipeline:
         existing = namespace_doc(current) is not None
         exposure_base = old_hard if existing or tier not in offered else offered[tier].quota
         # A create has no quota change: a planned one carries no tierChange or quotaIncreasePct, and neither does its restore.
-        facts = {**(tiers.compare(env, old_tier, old_hard, tier, hard, self.quota_used(cluster_id, ns, old_rq)).facts()
-                    if existing else {}),
+        facts = {**(tiers.compare(env, old_tier, old_hard, tier, hard,
+                                  self._use_if_lowered(cluster_id, ns, old_rq, old_hard, hard)).facts() if existing else {}),
                  "capacity": cap.status, "capacityFresh": cap.fresh, "beyondTier": bool(beyond), "beyondTierKeys": sorted(beyond),
                  # A folder that Git no longer holds is written again as a create: exposure over what the tier gives, and the
                  # metadata of a new namespace (the first cmapi.net/team is no change of it).
@@ -984,12 +986,20 @@ class Pipeline:
         live = cache.get("ResourceQuota", ns, name) if isinstance(name, str) else None
         if live is None:
             return self._use_unknown(cluster_id, ns, f"the live namespace has no ResourceQuota {name}")
+        if is_scoped(live.get("spec") or {}):
+            return self._use_unknown(cluster_id, ns, f"ResourceQuota {name} measures only its scope")
         raw = (live.get("status") or {}).get("used") or {}
         used = {k: str(v) for k, v in raw.items() if nano_units(v) is not None}
         for long, short in REQUEST_KEYS.values():
             if long not in used and short in used:
                 used[long] = used[short]
         return used
+
+    def _use_if_lowered(self, cluster_id: str, ns: str, quota: Mapping[str, Any] | None, old_hard: Mapping[str, str],
+                        hard: Mapping[str, str]) -> dict[str, str] | None:
+        """quota_used for a change that lowers a sizable bound, None for any other: a change of a label, a raise or a quota
+        kept as it is cannot fall below the use, so it reads no watch and logs no quota_used_unknown (TierCatalog.lowered)."""
+        return self.quota_used(cluster_id, ns, quota) if self.cfg.tiers.lowered(old_hard, hard) else None
 
     @staticmethod
     def _use_unknown(cluster_id: str, ns: str, reason: str) -> None:

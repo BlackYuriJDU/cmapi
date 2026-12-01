@@ -1608,6 +1608,8 @@ class MetadataKeys:
             # A character is one to four bytes in UTF-8, so a bound on bytes is at least this bound on characters.
             extra["maxLength"] = other.max_value_bytes
         schema: dict[str, Any] = {"type": "object", "properties": properties}
+        if kind == "label" and not patch and self.team_key != DEFAULT_TEAM_KEY:
+            schema["x-cmapi-team-key"] = self.team_key
         # A filled-in key is required too (#479, A1): a client sends its value or leaves it out, and cmapi fills it in.
         required = [key for key, rule in rules.items() if rule.required]
         if required and not patch:

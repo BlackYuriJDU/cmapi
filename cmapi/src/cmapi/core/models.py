@@ -415,7 +415,8 @@ class NamespaceCreate(RequestBody):
     placement_id: str | None = Field(default=None, description="The `placementId` of POST /api/v1/capacity:place: its hold "
                                                                "becomes this request's own. The placement must be active and "
                                                                "made for the path's cluster, its environment and the "
-                                                               "`cmapi.net/team` label sent here", examples=[None])
+                                                               "team label named by metadata-keys.yaml `teamKey` "
+                                                               "(`cmapi.net/team` by default)", examples=[None])
     on_behalf_of: str | None = Field(default=None, description="Username or employee ID, for services and automation", examples=[None])
     justification: str | None = Field(default=None, description="Why the namespace is needed", examples=["Payments service dev namespace"])
 
@@ -754,7 +755,8 @@ class ExpirationRow(Api):
     name: str = Field(description="Namespace", examples=["sprint-dev"])
     cluster_id: str = Field(description="Cluster", examples=["CRC"])
     env: str | None = Field(description="Environment (`cmapi.net/env`)", examples=["dev"])
-    team: str | None = Field(description="Team (`cmapi.net/team`)", examples=["payments"])
+    team: str | None = Field(description="Team from the label named by metadata-keys.yaml `teamKey` (`cmapi.net/team` by "
+                                         "default)", examples=["payments"])
     app: str | None = Field(default=None, description="`cmapi.net/app`", examples=[None])
     created: date | None = Field(description="The day the namespace was created on the cluster (its creationTimestamp), UTC",
                                  examples=["2026-10-01"])

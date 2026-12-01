@@ -71,3 +71,13 @@ def test_every_shipped_copy_names_a_declared_team_label(name):
     """A shipped file whose team label is not declared would give no namespace a team, and the allowance would apply to none."""
     keys = MetadataKeys(shipped()[name])
     assert keys.team_key in keys.rules["label"], (name, keys.team_key)
+
+
+def test_company_create_schema_identifies_the_placement_team(company):
+    labels = MetadataKeys(company).keys_view()["labels"]
+    assert labels["x-cmapi-team-key"] == "company.net/mnemonic"
+
+
+def test_additional_company_example_declares_its_effective_team_key():
+    keys = MetadataKeys.load(EX / "cluster-configs/policies/metadata-keys.company-479.yaml")
+    assert keys.team_key in keys.rules["label"]

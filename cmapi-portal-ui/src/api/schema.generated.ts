@@ -2620,7 +2620,7 @@ export interface components {
             state: "permanent" | "active" | "expiring" | "grace" | "pending_delete";
             /**
              * Team
-             * @description Team (`cmapi.net/team`)
+             * @description Team from the label named by metadata-keys.yaml `teamKey` (`cmapi.net/team` by default)
              * @example payments
              */
             team: string | null;
@@ -3381,7 +3381,7 @@ export interface components {
             onBehalfOf?: string | null;
             /**
              * Placementid
-             * @description The `placementId` of POST /api/v1/capacity:place: its hold becomes this request's own. The placement must be active and made for the path's cluster, its environment and the `cmapi.net/team` label sent here
+             * @description The `placementId` of POST /api/v1/capacity:place: its hold becomes this request's own. The placement must be active and made for the path's cluster, its environment and the team label named by metadata-keys.yaml `teamKey` (`cmapi.net/team` by default)
              * @example null
              */
             placementId?: string | null;

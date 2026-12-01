@@ -141,7 +141,9 @@ class ApprovalRules:
 
         A request beyond its tier always gets an answer from a rule. When no threshold that reads a beyond-tier fact is true,
         one approver of defaults.group is added: an instance that removes the rule does not open the gate by accident. A
-        rule that means no extra approval says so with `add: 0`.
+        rule that means no extra approval says so with `add: 0`. A quota lowered below what the pods request, or lowered
+        while their use cannot be read (quotaBelowRequested, #256), gets its answer the same way: docs/01, "A decrease
+        below what pods already request is refused unless approver-platform approve".
         """
         out = []
         for expr, t in self.thresholds:
@@ -155,6 +157,13 @@ class ApprovalRules:
             # A site may still mount the policy shipped before live usage existed.
             out.append((Slot("approver-platform", 1, "Live usage unavailable"),
                         "live usage unavailable: +1 approver-platform", frozenset({"usage"})))
+        if facts.get("quotaBelowRequested") and not any("quotaBelowRequested" in names for _, _, names in out):
+            # The fact was always false before #256, so a file without the rule never answered it. A file that answers it,
+            # with any group or with `add: 0`, is the site's policy and stands, also for a use that could not be read.
+            g = self.defaults["group"]
+            out.append((Slot(g, 1, "Quota below what pods request"),
+                        f"quota below what pods request, and no rule reads quotaBelowRequested: +1 {g}",
+                        frozenset({"quotaBelowRequested"})))
         if facts.get("beyondTier") and not any(names & BEYOND_FACTS for _, _, names in out):
             g = self.defaults["group"]
             out.append((Slot(g, 1, "Value beyond the tier"), f"beyond the tier, and no rule reads beyondTier: +1 {g}",
