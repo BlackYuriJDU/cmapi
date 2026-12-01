@@ -950,7 +950,7 @@ Three plugins have writes (`WRITERS`): `namespaces`, `adoption` (#26), and `capa
 
 ## `integrations.yaml`
 
-Optional. The code that reads it is `cmapi/src/cmapi/core/sync.py` (`DeliveryConfig.from_integrations`), `cmapi/src/cmapi/core/channels.py` and `cmapi/src/cmapi/routers/admin.py`. The chart writes it from the values `delivery.*`, `argocd.*` and `notifier.*` (`deploy/helm/cmapi/templates/config.yaml`).
+Optional. The code that reads it is `cmapi/src/cmapi/core/sync.py` (`DeliveryConfig.from_integrations`), `cmapi/src/cmapi/core/channels.py`, `cmapi/src/cmapi/core/operations.py` (`OperationsSettings.from_integrations`, #26) and `cmapi/src/cmapi/routers/admin.py`. The chart writes it from the values `delivery.*`, `argocd.*` and `notifier.*` (`deploy/helm/cmapi/templates/config.yaml`).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -962,7 +962,9 @@ Optional. The code that reads it is `cmapi/src/cmapi/core/sync.py` (`DeliveryCon
 | `delivery.argocd.rootApplication` | text | `cluster-configs-{clusterId}` | The name of the root Application. `{clusterId}` becomes the cluster ID in lower case with `_` as `-`, and `{namespace}` the request's namespace. Any other placeholder in this template or in `delivery.flux.kustomization` stops the start (`core/sync.py`) |
 | `syncSignal.pollInterval` | duration | `30s` | How often the worker reads a merged request's objects (and the Application in `argocd` mode, or the signal) |
 | `syncSignal.default`, `syncSignal.reconcileInterval` | text | None. With no `syncSignal` key the route reports `{default: poll}` | Reported by `GET /api/v1/admin/integrations`. No other code reads them. The value `notify` is not built |
-| `operations.*` | mapping | `engine: builtin` | Reported by `GET /api/v1/admin/integrations`. No built code runs an operation engine |
+| `operations.engine` | `builtin`, `argo-workflows` or `tekton` | `builtin` | The engine that runs operations (#26). `builtin` runs the steps in the cmapi worker, with their state in PostgreSQL. This build has no adapter for `argo-workflows` or `tekton`: an instance that names one starts and stays ready, and every `POST /api/v1/operations` answers 503 `operations-engine-unavailable`; the reads still answer, and a run the built-in engine started goes on. Another value stops the start (`OperationsSettings`, `core/operations.py`). Also reported by `GET /api/v1/admin/integrations` |
+| `operations.builtin.maxConcurrentSteps` | integer, 1 to 64 | `4` | The steps of every run that may be `Running` at once (queued or running now). A step that waits for a request, an import or a retry's backoff is `Waiting` and does not count. docs/02: "separate from request jobs, so operations never starve them". Another value stops the start |
+| `operations.argoWorkflows`, `operations.tekton` | mapping | None | Not read: the adapters are not built |
 | `events.*` | mapping | `publisher: none` | Reported by the same route. No built code publishes events |
 | `notifier.smtp.host` | text | None | The SMTP host. Without it, only the portal channel is active, and expiry notices are recorded for the Expiration tab without an email |
 | `notifier.smtp.port` | integer | `25`, or `465` with `tls: implicit` | The SMTP port |
