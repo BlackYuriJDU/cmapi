@@ -20,6 +20,7 @@ from typing import Any, Mapping
 import yaml
 
 from cmapi.core.capacity import CapacitySettings
+from cmapi.core.configfile import read_config
 from cmapi.core.ports import CapacityResult, Finding, PrRef
 from cmapi.core.tiers import qty
 
@@ -206,8 +207,8 @@ class KubeCluster:
 class SimulatedCapacity:
     def __init__(self, clusters_yaml: str, cluster: KubeCluster):
         path = Path(clusters_yaml)
-        self.clusters = yaml.safe_load(path.read_text())["clusters"]
-        self.capacity = CapacitySettings(yaml.safe_load(path.with_name("capacity.yaml").read_text()))
+        self.clusters = read_config(path)["clusters"]
+        self.capacity = CapacitySettings(read_config(path.with_name("capacity.yaml")))
         self.k = cluster
 
     def check(self, cluster_id: str, environment: str, cpu_delta: float, memory_delta: float) -> CapacityResult:

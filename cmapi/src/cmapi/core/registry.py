@@ -48,7 +48,7 @@ from cmapi.core.clients.policyreports import ReportCache
 from cmapi.core.clients.redact import order_forms, redact, secret_forms
 from cmapi.core.clients.trust import Trust, file_context, require_https, trusted_context, valid_server_name
 from cmapi.core.cluster_tokens import READER_IDENTITY, ReaderGrant, TokenPolicy
-from cmapi.core.configfile import ConfigError, document
+from cmapi.core.configfile import ConfigError, document, read_text
 from cmapi.core.errors import Problem
 from cmapi.core.observability import CLUSTER_STATUS, CLUSTER_TLS_INSECURE, cluster_http_call, log, set_token_expiry
 from cmapi.core.sync import MODES as DELIVERY_MODES
@@ -322,7 +322,7 @@ def load_policies(path: Path, allowed_environments: set[str],
                   token_defaults: TokenPolicy = TokenPolicy()) -> dict[str, ClusterPolicy]:
     """The clusters.yaml entries, each checked. A problem anywhere stops the start (ConfigError) with every problem of the
     file's shape named, and the first problem of each entry that has one."""
-    raw, twice = document(path.read_text(), "clusters.yaml")     # core/configfile.py, every config file's reader (#781)
+    raw, twice = document(read_text(path, "clusters.yaml"), "clusters.yaml")     # every config file's reader (#781)
     items, problems = _entries(raw)
     problems = twice + problems
     out: dict[str, ClusterPolicy] = {}

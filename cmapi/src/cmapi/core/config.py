@@ -38,7 +38,7 @@ from cmapi.core.approvals import ApprovalRules
 from cmapi.core.authz import DEFAULT_GROUP_PATH, RolePolicy, check_group_path
 from cmapi.core.cluster_tokens import TokenPolicy
 from cmapi.core.clustertls import ClusterTLSSettings
-from cmapi.core.configfile import ConfigError, parse_config
+from cmapi.core.configfile import ConfigError, parse_config, read_text
 from cmapi.core.errors import Problem
 from cmapi.core.giturl import GitConfigError, parse_remote
 from cmapi.core.http_settings import DEFAULT_MAX_REQUEST_BODY_BYTES, parse_http
@@ -88,7 +88,7 @@ def environment_not_served(cfg: InstanceConfig, env: str) -> Problem:
 def _read(path: Path, name: str) -> tuple[dict, str]:
     """The content of one config file, and the hash of its text. A key written twice or a text that is not YAML is a
     ConfigError naming `name` and the line (core/configfile.py, #781)."""
-    text = path.read_text()
+    text = read_text(path, name)
     return parse_config(text, name) or {}, hashlib.sha256(text.encode()).hexdigest()[:16]
 
 

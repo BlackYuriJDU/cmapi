@@ -165,3 +165,12 @@ def test_the_token_renewal_guide_example_loads(tmp_path):
     guide = (ROOT / "docs/20-cluster-token-renewal.md").read_text()
     source = guide.split("# clusters.yaml, one cluster\n")[1].split("```")[0]
     assert load(tmp_path, source)["OCP_GF15"].cluster_tokens.duration == 3600
+
+
+def test_a_file_that_is_not_utf8_is_a_config_error(tmp_path):
+    """#781's review: a clusters.yaml saved as Latin-1 was a UnicodeDecodeError that named no file."""
+    path = tmp_path / "clusters.yaml"
+    path.write_bytes("clusters:\n  CRC: {environment: dev}   # caf\u00e9\n".encode("latin-1"))
+    with pytest.raises(ConfigError) as e:
+        load_policies(path, {"dev", "prod"})
+    assert e.value.problems == ["clusters.yaml: line 2: not UTF-8 text"]

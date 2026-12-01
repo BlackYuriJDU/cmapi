@@ -23,6 +23,10 @@ from typing import Any, Iterator
 import yaml
 
 _MERGE = "tag:yaml.org,2002:merge"
+# PyYAML's messages that end with a name it took from the file: an alias, a tag or a tag handle. A value written without
+# quotes that starts with * or ! is read as one (YAML 1.2.2, 5.3: "*" denotes an alias node, "!" a node tag), so the name
+# can be a password: `password: *hunter2` gave "found undefined alias 'hunter2'". Only these words of them are shown.
+_NAMES_FILE_TEXT = ("found undefined alias", "found undefined tag handle", "could not determine a constructor for the tag")
 
 
 class ConfigError(ValueError):
@@ -37,18 +41,20 @@ class _ConfigLoader(yaml.SafeLoader):
     """SafeLoader whose value that a standard tag cannot build fails as a YAMLError at that value's line.
 
     SafeConstructor builds a scalar with Python's own types, which raise their own errors: a plain 2026-13-45 raises
-    ValueError from datetime.date, `!!bool maybe` KeyError (PyYAML 6.0.2, lib/yaml/constructor.py). They carry no line, and a
-    KeyError's text is the value itself. core/kube_yaml.py's reader of manifests does the same (#680)."""
+    ValueError from datetime.date, `!!bool maybe` KeyError, `!!int ''` IndexError (PyYAML 6.0.2, lib/yaml/constructor.py).
+    They carry no line, and a KeyError's text is the value itself. core/kube_yaml.py's reader of manifests does the same
+    (#680)."""
 
     def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
         try:
             return super().construct_object(node, deep=deep)
         except yaml.YAMLError:
             raise
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            # The tag's short name and the node's place only: never the value, which is the file's text.
+        except (ValueError, TypeError, LookupError, AttributeError):
+            # The tag's short name and the node's place only: never the value, which is the file's text. `from None`: a
+            # traceback prints each chained error, and the KeyError's text is the value.
             raise yaml.constructor.ConstructorError(None, None, f"a value that is not a valid {node.tag.rsplit(':', 1)[-1]}",
-                                                    node.start_mark) from exc
+                                                    node.start_mark) from None
 
 
 def _twice_written_keys(node: yaml.Node | None, done: set[int], keys: _ConfigLoader) -> Iterator[str]:
@@ -82,18 +88,27 @@ def document(text: str, name: str) -> tuple[Any, list[str]]:
     """The content of the config file `name` and each key it writes twice ("line N: the key 'k' is written twice in one
     mapping"), for a loader that names them with the file's other problems (clusters.yaml). A text that is not YAML, or
     that holds a value its tag cannot build (a date such as 2026-13-45), is a ConfigError that names the file and the line,
-    instead of PyYAML's own error."""
+    instead of PyYAML's own error.
+
+    The ConfigError is raised `from None`. PyYAML's error prints the line of the file where it stopped (yaml/error.py,
+    Mark.__str__), and nothing catches a ConfigError at the start, so Python would print that line, with the values next to
+    the mistake, into the pod's log as the cause of the ConfigError."""
     try:
-        twice = list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set(), _ConfigLoader("")))
-        return yaml.load(text, Loader=_ConfigLoader), twice
+        # The load first: the walk then builds only the keys of a file that SafeLoader could load.
+        content = yaml.load(text, Loader=_ConfigLoader)
+        return content, list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set(), _ConfigLoader("")))
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f"line {mark.line + 1}: " if mark else ""
-        why = getattr(exc, "problem", None) or exc
-        raise ConfigError([f"{name}: {where}not YAML that can be read: {why}"]) from exc
-    except RecursionError as exc:
+        why = str(getattr(exc, "problem", None) or exc)
+        why = next((words for words in _NAMES_FILE_TEXT if why.startswith(words)), why)
+        raise ConfigError([f"{name}: {where}not YAML that can be read: {why}"]) from None
+    except ValueError:
+        # No YAMLError and no line: PyYAML's scanner builds a \U escape with chr(), which refuses a number above 10FFFF.
+        raise ConfigError([f"{name}: not YAML that can be read: an escape such as \\U00110000 that is no character"]) from None
+    except RecursionError:
         # PyYAML's composer recurses once for each level of nesting, and so does the walk above.
-        raise ConfigError([f"{name}: not YAML that can be read: nested deeper than cmapi reads"]) from exc
+        raise ConfigError([f"{name}: not YAML that can be read: nested deeper than cmapi reads"]) from None
 
 
 def parse_config(text: str, name: str) -> Any:
@@ -105,7 +120,19 @@ def parse_config(text: str, name: str) -> Any:
     return content
 
 
+def read_text(path: str | Path, name: str) -> str:
+    """The text of the config file at `path`. YAML is UTF-8 text here (YAML 1.2.2, 5.2: a processor "must support the UTF-8
+    and UTF-16 character encodings", and UTF-8 is the default), read as such whatever the process's locale is. A file in
+    another encoding, such as one saved as Latin-1 with an accented letter in a comment, is a ConfigError that names the file
+    and the line, instead of a UnicodeDecodeError that names neither."""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        line = exc.object[:exc.start].count(b"\n") + 1
+        raise ConfigError([f"{name}: line {line}: not UTF-8 text"]) from None
+
+
 def read_config(path: str | Path, name: str | None = None) -> Any:
     """The content of the config file at `path`, named `name` in each problem (the file's own name when not given)."""
-    path = Path(path)
-    return parse_config(path.read_text(), name or path.name)
+    name = name or Path(path).name
+    return parse_config(read_text(path, name), name)
