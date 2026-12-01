@@ -21,7 +21,6 @@ data:
     clusters:
       OCP_GF1:
         names: [legacy-batch]
-    skip:                                 # objects inside an adopted namespace never adopted
-      serviceAccounts: [default, builder, deployer, pipeline]
-      roleBindings: ["system:image-pullers", "system:image-builders", "system:deployers"]
-      annotationPrefixes: ["openshift.io/sa.scc.", "kubectl.kubernetes.io/"]
+    skip:
+      # D3a decides which matching keys can be omitted safely; keep others with skipped-key-kept and list their managers.
+      keyPrefixes: ["openshift.io/sa.scc.", "kubectl.kubernetes.io/", "kubernetes.io/metadata.name", "pod-security.kubernetes.io/"]

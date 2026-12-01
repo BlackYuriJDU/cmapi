@@ -499,7 +499,11 @@ def held_owned_keys(snap: Snapshot, owner: Owner, keys: MetadataKeys) -> list[Ad
     D3 keeps it as it is, so it becomes Git's, and cmapi acts on it from then on: cmapi.net/expires-at starts the expiry
     notices and the delete after grace (jobs/expire_check.py), cmapi.net/protected protects the namespace (#366), and
     cmapi.net/beyond-tier names values as approved beyond the tier (tiers.rendered_overrides). No request could have set
-    one, so each is a finding that a person judges, never an informational one (INFORMATIONAL_FINDINGS)."""
+    one, so each is a finding that a person judges, never an informational one (INFORMATIONAL_FINDINGS).
+
+    Membership of the two lists, not `classify`: classify reports an operatorOnly key under a reserved prefix as reserved,
+    which decides who may write it, while protected.labels may still name it (#760's review). Load refuses a skip prefix
+    over either list (config.load_instance), so the snapshot holds every such key the namespace has."""
     base = folder(owner.cluster_id, snap.namespace["metadata"]["name"])
     namespace_stamp, object_stamp = stamps(owner)
     out: list[AdoptionFinding] = []
@@ -511,13 +515,12 @@ def held_owned_keys(snap: Snapshot, owner: Owner, keys: MetadataKeys) -> list[Ad
             for key, value in sorted((meta.get(stanza) or {}).items()):
                 if key in mine:
                     continue                 # D4 writes it: a value that differs is system-key-replaced
-                owner_class = keys.classify(key, word)
-                if owner_class == "system":
+                if key in keys.system:
                     out.append(AdoptionFinding("system-key-held", path,
                                                f"{kind}/{meta['name']}: the {word} {key}={value} is one that only cmapi "
                                                "writes, and the object already holds it: kept as it is, and cmapi reads it "
                                                "from now on", key))
-                elif owner_class == "operatorOnly" and kind == "Namespace":
+                elif key in keys.operator_only and kind == "Namespace":
                     out.append(AdoptionFinding("operator-only-key-held", path,
                                                f"the {word} {key}={value} is one that only an operator may set, and the "
                                                "namespace already holds it: kept as it is", key))

@@ -9,7 +9,7 @@ LimitRange that it does not own "as Git holds it" (core/render/manifests.py). Bo
 from __future__ import annotations
 
 from cmapi.core.plan_read import Unreadable, read_plan
-from test_read_plan_751 import NAMESPACE, NS, QUOTA, Cluster, folder, served
+from test_read_plan_751 import NAMESPACE, NS, QUOTA, folder, served
 
 POLICY = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "deny-all", "namespace": NS},
           "spec": {"podSelector": {}}}
@@ -69,4 +69,3 @@ def test_the_five_rendered_kinds_in_the_requests_namespace_confirm_as_before():
     files = folder(NAMESPACE, QUOTA)
     found = read_plan(served(NAMESPACE, QUOTA).get, NS, files)
     assert found.ok and found.summary() == "1 Namespace, 1 ResourceQuota and 0 LimitRanges match the plan"
-    assert isinstance(Cluster(), Cluster)

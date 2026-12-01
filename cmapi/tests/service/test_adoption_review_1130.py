@@ -11,16 +11,25 @@ approval, and every real deviation adds the extra approver (the adoption design'
    notices and the delete after grace, cmapi.net/protected protects without namespaces:protect, cmapi.net/beyond-tier reads
    as an approval.
 2. Under Flux, a skip-prefix key that `kubectl label` wrote was left out of Git as "stays on the cluster", and Flux removes it.
+
+#760's review (reviewer 2) closes two ways round 1 that a site's files opened, and pins the ruling on a supplied key:
+3. A skip prefix that covers such a key left it out of the snapshot, so 1 never saw it: the start now stops.
+4. An operatorOnly key under a reserved prefix classifies as reserved, and 1 skipped it: 1 now reads the lists.
+5. An operator who supplies a protection label at adoption has namespaces:protect, which the request checks; a first
+   protection adds no approver (docs/18, sensitiveKeys, #366), so the adoption keeps the base approval.
 """
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
 import pytest
 import yaml
 
-from test_adoption_findings_746 import NS, SUPPLIED, _fields, needed, plan, run46_namespace
-from test_flow import OPAL, auth
+from cmapi.core.adoption import AdoptionSettings
+from cmapi.core.config import ConfigError, load_instance
+from test_adoption_findings_746 import ADOPT, NS, SUPPLIED, _fields, needed, plan, run46_namespace
+from test_flow import OLA, OPAL, auth
 
 PATH = f"clusters/CRC/namespaces/{NS}/"
 BASE_ONLY = [{"group": "approver-platform", "count": 1, "reason": "Adoption of an existing namespace"}]
@@ -144,4 +153,72 @@ def test_a_manager_list_that_is_not_one_stops_the_start():
         AdoptionSettings.parse({"skip": {"takenOverManagers": "kubectl*"}}, {"dev"})
     assert AdoptionSettings.parse({"skip": {"takenOverManagers": ["kubectl*"]}}, {"dev"}).taken_over == ("kubectl*",)
     assert AdoptionSettings.parse({}, {"dev"}).taken_over == ()
-    assert auth and OPAL
+
+
+# --------------------------------------------------------------------------- 3. to 5. #760's review
+
+def _with_adoption(test_config, tmp_path, adoption_yaml):
+    """The test instance's files with this adoption.yaml."""
+    d = tmp_path / "config"
+    shutil.copytree(test_config, d)
+    (d / "adoption.yaml").write_text(adoption_yaml)
+    return d
+
+
+@pytest.mark.parametrize("prefix", ["do-not-delete", "cmapi.net/env", "cmapi.net/"])
+def test_a_skip_prefix_that_covers_a_key_of_cmapi_or_an_operator_stops_the_start(test_config, tmp_path, prefix):
+    """D3a could leave such a key on the cluster and out of Git: then held_owned_keys did not see it, nor did D4's
+    system-key-replaced, and the plan took the base approval for a protection label or a stamp that cmapi overwrites."""
+    d = _with_adoption(test_config, tmp_path, f'skip: {{keyPrefixes: ["kubectl.kubernetes.io/", "{prefix}"]}}\n')
+    with pytest.raises(ConfigError, match="skip.keyPrefixes"):
+        load_instance(d, d / "metadata-keys.yaml")
+
+
+def test_the_shipped_skip_prefixes_and_the_hub_example_still_load(test_config, tmp_path):
+    example = Path(__file__).resolve().parents[3] / "examples" / "hub" / "cmapi-adoption-configmap.yaml"
+    raw = yaml.safe_load(yaml.safe_load(example.read_text())["data"]["adoption.yaml"])
+    assert AdoptionSettings.parse(raw, {"prod"}).skip_prefixes == AdoptionSettings().skip_prefixes
+    d = _with_adoption(test_config, tmp_path, yaml.safe_dump({"skip": raw["skip"]}))
+    assert load_instance(d, d / "metadata-keys.yaml").adoption.skip_prefixes == AdoptionSettings().skip_prefixes
+
+
+@pytest.fixture
+def site_world(test_config, fresh_db, keys, monkeypatch, tmp_path):
+    """A site whose operatorOnly names a protection label under a reserved prefix (kubernetes.io/): classify gives it
+    "reserved", so no request may write it, and protected.labels may still name it."""
+    from conftest import build_world
+    d = tmp_path / "config"
+    shutil.copytree(test_config, d)
+    mk = (d / "metadata-keys.yaml").read_text()
+    shipped = "operatorOnly: [cmapi.net/protected, do-not-delete]"
+    assert mk.count(shipped) == 1
+    (d / "metadata-keys.yaml").write_text(mk.replace(shipped, "operatorOnly: [cmapi.net/protected, do-not-delete, "
+                                                              "kubernetes.io/site-protection]"))
+    with build_world(d, keys, monkeypatch) as w:
+        yield w
+
+
+def test_an_operator_key_under_a_reserved_prefix_is_judged_too(site_world):
+    client, ctx, git, kube, validator, keys = site_world
+    assert ctx.cfg.metadata.classify("kubernetes.io/site-protection", "label") == "reserved"
+    run46_namespace(kube, extra_labels={"kubernetes.io/site-protection": "true"})
+    p = plan(client, keys, **SUPPLIED)
+    assert namespace_of(p)["labels"]["kubernetes.io/site-protection"] == "true", "D3: kept as it is"
+    assert judged(p) == ["operator-only-key-held"], judged(p)
+    assert p["approval"]["slots"] == WITH_FINDINGS
+
+
+def test_an_operator_who_supplies_a_protection_label_needs_the_base_approval_only(world):
+    """D20: "an operator-only key needs namespaces:protect, as on any change". The request carries that permission, and a
+    change that first protects a namespace adds no approver (#366). A requester is refused, as before (#739)."""
+    client, ctx, git, kube, validator, keys = world
+    run46_namespace(kube)
+    body = {"justification": "Bring cmapi-adopt-demo under cmapi", "annotations": SUPPLIED["annotations"],
+            "labels": {**SUPPLIED["labels"], "cmapi.net/protected": "true"}}
+    r = client.post(ADOPT + "?dryRun=true", json=body, headers=auth(keys, "opal", **OPAL))
+    assert r.status_code == 200, r.text
+    p = r.json()
+    assert namespace_of(p)["labels"]["cmapi.net/protected"] == "true"
+    assert judged(p) == [] and p["approval"]["slots"] == BASE_ONLY
+    refused = client.post(ADOPT + "?dryRun=true", json=body, headers=auth(keys, "ola", **OLA))
+    assert refused.status_code == 403, refused.text
