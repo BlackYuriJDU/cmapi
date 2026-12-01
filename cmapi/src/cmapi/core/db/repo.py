@@ -267,7 +267,7 @@ class RequestRepo:
 
     def record_rejection(self, row: ChangeRequestRow, who: Identity, comment: str, decided_for: str) -> None:
         """A rejection's approvals row (#780): docs/01, "Each decision is an approvals row and an audit event". `decided_for`
-        is ApprovalLedger.reject(), the approving group of the open seat. The move to rejected writes the request event."""
+        is ApprovalLedger.reject(), the approving group it is decided for. The move to rejected writes the request event."""
         self.s.add(ApprovalRow(request_id=row.request_id, approver_sub=who.sub, username=who.username, decision="reject",
                                groups=sorted(who.groups), counted_for=decided_for, comment=comment))
         self.s.flush()

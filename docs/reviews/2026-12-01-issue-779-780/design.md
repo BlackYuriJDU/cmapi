@@ -89,8 +89,9 @@ pod of the earlier release that inserts an approval during a rolling update stil
 of `counted_for` after each approval never count a rejection. A rejection writes no `request_events` row of its own: the
 `rejected` event of the move carries its comment, as before. The audit event is unchanged.
 
-The group of a rejection is the approving group of the seat the person would fill now, by the same matching that gives an
-approval its `counted_for` (`ApprovalLedger.reject`).
+The group of a rejection is a group that the request still needs (`remaining()`) when the person is in one. Otherwise it is
+the approving group of the seat the person would fill, by the same matching that gives an approval its `counted_for`
+(`ApprovalLedger.reject`). The review changed this: see "What the review changed".
 
 ### 6. Migration 0014, and 0013
 
@@ -139,6 +140,27 @@ On the Mac, PostgreSQL 16, database `cmapi_t779`; no cluster.
 - `cmapi/tests/service/test_decisions_story_18.py` (story #18, from PR #784): Opal's refused reject beside her refused
   approve (every table unchanged, `decision_state`), and the rejection's approvals row in the reject block. Before (main
   5d15e215), 1 failed (the reject answered 200) and 2 passed; after, 3 passed.
+
+## What the review changed
+
+Reviewer 1 was Codex (gpt-6.2-astra); reviewer 2 was Fable. Both ran on an export of f19279d8.
+
+- **Who may reject stays who may approve (decision 1).** Reviewer 1 proposed that a rejection needs a seat that is open in
+  the current assignment, while an approval may still move an earlier approver of two groups. Reviewer 2 refused it, and the
+  test `test_who_may_reject_is_who_may_approve_and_the_group_is_one_still_open` holds the rule. The current assignment is one
+  of several equal answers of the matching: an approver of approver-prod and approver-platform holds the prod seat only
+  because approver-prod is the rule's first slot. Under the proposal a prod approver could complete that request and not
+  reject it, and a platform approver could do both, by the order of two lines of approval-rules.yaml. GitLab gives the two
+  actions one prerequisite ("You have permission to deploy to the protected environment", "Approve or reject a deployment",
+  <https://docs.gitlab.com/ci/environments/deployment_approvals/>, fetched 2026-12-01).
+- **The group of a rejection (decision 5).** Reviewer 1's case stands for the record: a rejecter of both groups was recorded
+  for approver-prod, the group of the stored approval, while approver-platform was the one still needed. An approval stores
+  the new assignment for every row; a rejection moves no approval, so its group is now one that `remaining()` names when the
+  person is in one.
+- **The reject operation's 409 examples** are the ledger's words for a rejection (`REJECT_DETAILS`, `core/docs.py`).
+- **The owner of a service client.** Decision 4 says that the owner of the client that filed a request is refused. The
+  ledger has the check, and no route gives it owners, for `:approve` as for `:reject`: cmapi keeps no record of who owns a
+  client. This is older than #779. docs/14, "What is not built", says so, and it is filed as its own issue, #789 (Medium, security, waiting on the owner's decision on where client ownership comes from).
 
 ## What is not changed
 

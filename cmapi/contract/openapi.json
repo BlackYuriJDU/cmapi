@@ -26145,7 +26145,7 @@
                   "already-approved": {
                     "value": {
                       "code": "already-approved",
-                      "detail": "This person already approved the request",
+                      "detail": "This person already approved the request, and a person decides a request once",
                       "status": 409,
                       "title": "already approved",
                       "type": "https://cmapi.ephico2real.com/problems/already-approved"
@@ -26163,7 +26163,7 @@
                   "self-approval": {
                     "value": {
                       "code": "self-approval",
-                      "detail": "Requesters cannot approve their own request here",
+                      "detail": "Requesters cannot reject their own request here; :cancel withdraws it",
                       "status": 409,
                       "title": "self approval",
                       "type": "https://cmapi.ephico2real.com/problems/self-approval"

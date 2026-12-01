@@ -12,14 +12,19 @@ approvals, and its downgrade refuses while a rejection is stored (the owner's ru
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import psycopg
+import pytest
 from sqlalchemy import func, select
 
 import conftest
+from cmapi.core.approvals import ApprovalLedger, Requirement, Slot
 from cmapi.core.db import Database
 from cmapi.core.db.models import ApprovalRow, AuditEventRow, RequestEventRow
-from cmapi.core.identity.claims import Person
+from cmapi.core.docs import problem_example
+from cmapi.core.errors import Problem
+from cmapi.core.identity.claims import Identity, Person
 from cmapi.core.identity.directory import CachedDirectory, InMemoryDirectory
 from test_flow import AMY, NS, OLA, OPAL, auth
 from test_idempotency_caller_592 import _insert, _refused, _run
@@ -186,3 +191,24 @@ def test_a_database_at_0012_is_behind_this_code(monkeypatch):
         assert db.schema_status() == "behind: at 0012, needs 0014"
     finally:
         db.engine.dispose()
+
+
+def test_the_documented_refusals_of_a_rejection_are_the_ledgers_words():
+    """The reject operation's 409 examples took :approve's details: a requester who looked up their refusal read "cannot
+    approve", with no word of :cancel. Each example is now the detail that ApprovalLedger.reject raises."""
+    who = Identity(sub="sub-ola", username="ola", kind="user", client_id="portal")
+    amy = Identity(sub="sub-amy", username="amy", kind="user", client_id="portal", groups=frozenset({"/g/platform"}))
+    rule = Requirement("review", (Slot("platform", 2, "review"),), False, 24, (), group_path="/g/{name}")
+    ledger = ApprovalLedger(rule, requester_sub=who.sub)
+    assert not ledger.approve(amy, permitted=True)
+    spec = json.loads((Path(__file__).resolve().parents[2] / "contract/openapi.json").read_text())
+    examples = spec["paths"]["/api/v1/requests/{request_id}:reject"]["post"]["responses"]["409"]["content"][
+        "application/problem+json"]["examples"]
+    for code, person in [("self-approval", who), ("already-approved", amy)]:
+        with pytest.raises(Problem) as refused:
+            ledger.reject(person, permitted=True)
+        assert refused.value.code == code
+        assert problem_example(code, "requests:reject")["detail"] == refused.value.detail, code
+        assert examples[code]["value"]["detail"] == refused.value.detail, code
+    # :approve keeps its own words.
+    assert problem_example("self-approval", "requests:approve")["detail"] == "Requesters cannot approve their own request here"

@@ -95,7 +95,7 @@ class ApprovalRow(Base):
     # during a rolling update, an approval. Only approve rows fill slots (RequestRepo.approvals).
     decision: Mapped[str] = mapped_column(String(10), nullable=False, default="approve", server_default="approve")
     # The approving group of approval-rules.yaml whose slot this approval fills, from the ledger's assignment; for a
-    # rejection, the group of the open seat it was decided for. `groups` is each group of the person, so it cannot say that.
+    # rejection, the group it was decided for (ApprovalLedger.reject). `groups` is each group of the person, so cannot say that.
     # NULL: an approval recorded before migration 0004, and not known (#171).
     counted_for: Mapped[str | None] = mapped_column(String(100))
     comment: Mapped[str] = mapped_column(Text, nullable=False, default="")

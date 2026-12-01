@@ -356,10 +356,12 @@ class ApprovalLedger:
 
         permitted: whether the instance's role policy grants requests:reject in this request's environment; None falls back
         to the built-in roles. The rejection fills no slot and is not added to the entries: one eligible rejection ends the
-        request. Its group is the one whose open seat the person would fill now, by the matching that gives an approval its
-        counted_for."""
+        request. Who may reject is who may approve. The group is one that remaining() names when the person is in one,
+        because a rejection moves no approval; otherwise it is the group their approval would have counted for."""
         entry = {"sub": rejecter.sub, "username": rejecter.username, "groups": frozenset(rejecter.groups)}
-        return self._seats()[self._eligible(rejecter, "reject", permitted, entry)]
+        seat = self._eligible(rejecter, "reject", permitted, entry)
+        still_open = [r["group"] for r in self.remaining() if self.requirement.token_group(r["group"]) in rejecter.groups]
+        return still_open[0] if still_open else self._seats()[seat]
 
     def _eligible(self, person: Identity, verb: str, permitted: bool | None, entry: dict[str, Any]) -> int:
         """The checks of a decision, approve or reject, in docs/14's order; returns the seat the person would fill.

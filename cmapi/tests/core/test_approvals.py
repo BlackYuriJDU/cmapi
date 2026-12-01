@@ -314,3 +314,33 @@ def test_a_requester_rejects_where_self_approval_is_allowed(rules):
     req = rules.decide(facts(environment="rnd", namespace="payments-rnd", tier="large"))
     led = ApprovalLedger(req, requester_sub="sub-ola")
     assert led.reject(person("ola", groups={"/cmapi/app-cmapi-rbac-approver-platform"}, **APPROVER)) == "approver-platform"
+
+
+def test_who_may_reject_is_who_may_approve_and_the_group_is_one_still_open(rules):
+    """amy is in both groups and holds the prod seat only because approver-prod is the rule's first slot. Her approval can
+    move, so a prod approver can still complete the request, and can then reject it too: the answer does not hang on the
+    order of the slots. A rejection moves no approval, so a person of both groups is recorded for the group remaining() names."""
+    req = rules.decide(facts(action="update", quotaIncreasePct=150))      # 1 approver-prod + 1 approver-platform
+    prod, platform = req.token_group("approver-prod"), req.token_group("approver-platform")
+    people = [person("bob", groups={prod}, **APPROVER), person("cat", groups={platform}, **APPROVER),
+              person("cal", groups={prod, platform}, **APPROVER), person("dan", groups={"/cmapi/app-cmapi-rbac-approver-qa"}, **APPROVER)]
+
+    def ledger():
+        led = ApprovalLedger(req, requester_sub="sub-ola")
+        assert not led.approve(person("amy", groups={prod, platform}, **APPROVER))
+        assert led.remaining() == [{"group": "approver-platform", "needed": 1}]
+        return led
+
+    def refusal(act, who):
+        try:
+            act(who)
+        except Problem as e:
+            return e.code
+        return None
+
+    assert [(p.username, refusal(ledger().approve, p)) for p in people] == \
+        [(p.username, refusal(ledger().reject, p)) for p in people] == \
+        [("bob", None), ("cat", None), ("cal", None), ("dan", "not-eligible")]
+    led = ledger()
+    assert [led.reject(p) for p in people[:3]] == ["approver-prod", "approver-platform", "approver-platform"]
+    assert led.counted_for() == {"sub-amy": "approver-prod"} and len(led.entries) == 1      # no approval moved
