@@ -48,7 +48,7 @@ PLUGIN_DISABLED = Counter("cmapi_plugin_disabled_total", "Writes refused because
                           ["plugin", "environment"])
 # The Git layer and the platform adapters (#286; the fields and metrics of Fable's design, 6.2). One count per operation
 # (core/git/oplog.py): op is clone, fetch, ls_remote, worktree, commit, push, merge_check, branch_delete, cleanup, and the host
-# calls pr_open, pr_find, pr_state, pr_list, merge, pr_comment, pr_close, status_read, status_write; result is ok, retry,
+# calls pr_open, pr_find, pr_state, pr_list, merge, pr_comment, pr_close, ci_runs, ci_jobs, status_write; result is ok, retry,
 # refused, skipped or error. No metric carries a request ID.
 GIT_OPS = Counter("cmapi_git_operations_total", "Git and Git host operations", ["op", "result"])
 GIT_DURATION = Histogram("cmapi_git_operation_seconds", "Git and Git host operation duration", ["op"])

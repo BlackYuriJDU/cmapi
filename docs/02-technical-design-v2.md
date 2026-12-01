@@ -734,14 +734,16 @@ The worker checks the returned reader subject and expiry, then patches only the 
 
 Both hub identities retain the import-reader grant. Its `get` permits reading one Secret, `list` supplies each discovery or renewal scan, and `watch` permits following changes. Discovery currently uses periodic lists. The only additional verb is `patch`, bound to the worker in the imports namespace so it can change an existing import. The expiry gauge `cmapi_cluster_token_expiry_seconds{cluster_id}` counts down from the annotated expiry. The alert compares it with 10% of the issued JWT lifetime. A successful patch emits `cluster_token_renewed` and increments the renewal counter with outcome `success`.
 
-Each instance imports only its own clusters. The baseline writes a cluster's Secret to the hub of the instance whose allowedEnvironments include that cluster's environment. Built: a clusters.yaml entry whose environment the instance does not serve stops the start (`load_policies`, `core/registry.py`). Import Secrets do not declare an environment; the environment comes from clusters.yaml. There is no cluster status `environment-not-served`: configuration outside the served environments is rejected before imports are checked. An imported cluster with no clusters.yaml entry can connect and is read-only. **Connection comes from the import; policy comes from the configuration.** The import Secret carries only connection fields: apiUrl, token, caData, tlsServerName and insecure. The cluster's entry in clusters.yaml carries only policy fields: clusterTokens, environment, gitopsPath, writes, delivery, labels, simulatedCapacity, and syncSignal, thanosUrl, metadata and placement, which no built code reads (docs/18, "`clusters.yaml` and `capacity.yaml`"). On CRC and kind, clusters.yaml is in the ConfigMap `cmapi-config` (`deploy/manifests/environments/crc/20-config.yaml`), not in the cluster-configs repository. Because the two sources hold different fields, neither can override the other.
+Each instance imports only its own clusters. The baseline writes a cluster's Secret to the hub of the instance whose allowedEnvironments include that cluster's environment. Built: a clusters.yaml entry whose environment the instance does not serve stops the start (`load_policies`, `core/registry.py`). Import Secrets do not declare an environment; the environment comes from clusters.yaml. There is no cluster status `environment-not-served`: configuration outside the served environments is rejected before imports are checked. An imported cluster with no clusters.yaml entry can connect and is read-only. **Connection comes from the import; policy comes from the configuration.** The import Secret carries only connection fields: apiUrl, token, caData, tlsServerName and insecure. The cluster's entry in clusters.yaml carries only policy fields: clusterTokens, environment, gitopsPath, writes, delivery, labels, simulatedCapacity, syncSignal, thanosUrl, metadata and placement (docs/18, "`clusters.yaml` and `capacity.yaml`"). Built (#264): `gitopsPath` takes only `clusters/<clusterId>` (another folder is #766), `syncSignal` only `poll` (`notify` is #767), and `metadata` only empty (#768); another value, an unknown key and a file of another shape stop the start with a ConfigError that names each problem. On CRC and kind, clusters.yaml is in the ConfigMap `cmapi-config` (`deploy/manifests/environments/crc/20-config.yaml`), not in the cluster-configs repository. Because the two sources hold different fields, neither can override the other.
 
 An imported cluster with no clusters.yaml entry is read-only: reads work, and writes return 422 cluster-not-writable (`ClusterRegistry.writable`). The same refusal comes from `writes: false`. Not built: the step of the cluster-onboard operation that adds the entry through a PR (propose-registry, #761; the operation itself is built, #26, and stops there for a cluster that clusters.yaml does not name), and the read of the Thanos URL from the thanos-querier Route. Capacity comes from the watch of each cluster and from `simulatedCapacity` (docs/18, `capacity.yaml`). Today an operator adds the entry to clusters.yaml and the pods start again (docs/13, "A second cluster: kind").
 
-**Cluster metadata.** *Built on main: only `labels`. cmapi reads `labels` from the entry (`ClusterPolicy.labels`), shows them in `GET /api/v1/clusters`, and matches `match.clusterSelector.matchLabels` of an auto-approval policy against them (`core/approvals.py`). `metadata` and `placement` are read and not used. Not built: the validation below, the zone check against the nodes, `matchExpressions`, the `labelSelector` query of `GET /api/v1/clusters`, and the region and zone in metrics and in capacity snapshots.* Each clusters.yaml entry can classify its cluster with a region, its availability zones, a few standard fields and free-form labels. cmapi turns these into a label set per cluster. Selectors over that set let approval rules, auto-approval, placement, integrations and operations pick clusters by what they are instead of listing IDs.
+**Cluster metadata.** *Built on main: only `labels`. cmapi reads `labels` from the entry (`ClusterPolicy.labels`), shows them in `GET /api/v1/clusters`, and matches `match.clusterSelector.matchLabels` of an auto-approval policy against them (`core/approvals.py`). `placement` is read by placement (#21). A non-empty `metadata` stops the start, since nothing reads it (#264, #768). Not built: the validation below, the zone check against the nodes, `matchExpressions`, the `labelSelector` query of `GET /api/v1/clusters`, and the region and zone in metrics and in capacity snapshots.* Each clusters.yaml entry can classify its cluster with a region, its availability zones, a few standard fields and free-form labels. cmapi turns these into a label set per cluster. Selectors over that set let approval rules, auto-approval, placement, integrations and operations pick clusters by what they are instead of listing IDs.
 
 ```yaml
 # config/clusters.yaml: policy and classification per cluster; connections come from imports
+# (the design's shape. Built, #264: the entries sit under the one key clusters, and syncSignal notify (#767) and a
+# non-empty metadata (#768) stop the start. examples/config/clusters.yaml is this cluster in the shape that loads)
 - clusterId: OCP_GF1
   environment: prod
   gitopsPath: clusters/OCP_GF1
@@ -1041,7 +1043,7 @@ cluster-configs/
 
 **Several documents in a file, several ResourceQuotas (#250).** A folder file is a YAML stream that may hold several documents. One reader parses every folder file, `kube_yaml.load_all` (each document that is a mapping), and each reader finds the objects it needs by kind, `namespace.yaml`'s Namespace too: before, a `namespace.yaml` with a trailing `---` answered 500. cmapi changes only its own ResourceQuota (`<ns>-quota`; a lone quota of another name is the one that a change of the quota, the tier or the limits acts on) and LimitRanges (`<ns>-limits-<resource>`, and the `<ns>-limits` of before #253, each carrying the `cmapi.net/tier-hash` of a tier's rendering; a team's `<ns>-limits-gpu` without it is kept). A change keeps every other ResourceQuota and LimitRange as Git holds it, in its own named file (D8's move of `resourcequota.yaml` and `limitrange.yaml`, the object unchanged). With several ResourceQuotas and none of them cmapi's, or with one that is not cmapi's and a change of labels, annotations or the expiry, it renders nothing of the tier beside them, and the plan sizes nothing (D9: "Any other request, a change of a label for example, leaves every object unchanged"). With several, a change of the quota or the tier is 409 several-resource-quotas, which names them. A folder file that does not parse, or holds a value that its tag cannot construct (a plain `2026-02-30`), or is nested deeper than the reader can read, is 409 folder-not-yaml on a read, a change and a delete of the namespace, where it was 500 (#680). The decision record is docs/reviews/2026-11-25-issue-250/README.md.
 
-If your cluster-configs repo keeps the existing segment/mnemonic/clusterEnv layout, the renderer maps clusterId to that path instead; the registry's gitopsPath is the only place the mapping lives.
+If your cluster-configs repo keeps the existing segment/mnemonic/clusterEnv layout, the renderer maps clusterId to that path instead; the registry's gitopsPath is the only place the mapping lives. *Not built (#766): the folder is always `clusters/<clusterId>`, and a gitopsPath other than that stops the start (#264).*
 
 **Label and annotation conventions.** Every key the API writes or reads lives under cmapi.net/; expiry is cmapi.net/expires-at and cmapi.net/expiry, written only for non-prod namespaces (Kyverno's cleanup TTL is not used).
 
@@ -1900,7 +1902,7 @@ protected:                      # never deletable through the API
 1. The planner returns facts (action, environment, namespace age, quota increase, usage ratios, capacity result).
 2. The engine applies environment, then pattern, then thresholds, then any auto-approval policy and its guards, and returns an ApprovalRequirement: rule name, required count, approving group and every reason.
 3. Core stores it in the approvals table and the request waits in pending\_approval; approvers act through POST /requests/{id}:approve or :reject (see Approval of record in Design and Architecture). Nothing is written to Git until the count is met.
-4. Once the count is met the request is approved and the bot opens the PR. CI runs the Kyverno bundle and kubeconform, and `cmapi/check` confirms that the request is approved and the PR head matches the plan. The bot checks these results before it merges. Requiring them for a manual merge needs branch protection (#227).
+4. Once the count is met the request is approved and the bot opens the PR. The Git host's CI runs the Kyverno bundle and kubeconform (on GitHub, the configuration repository's Actions jobs `ci/kubeconform` and `ci/kyverno`), and `cmapi/check` confirms that the request is approved and the PR head matches the plan. The worker posts `cmapi/check` alone and never a `ci/*` context, so the CI it waits for comes from a runner it does not hold (#60). It reads CI from the Actions API, not from commit statuses, which its own token can post: the jobs of one workflow file (`instance.git.ciWorkflow`, `ci.yml` by default) in its `pull_request` runs on the approved head, so a job of the same name in another workflow or in a push run is not CI, and CI of another head is never credited to the approved one. Requiring the checks for every merge, the bot's included, needs branch protection with `ci/*` pinned to the GitHub Actions app (#227). The Gitea stand-in has no runner: there the worker still posts all three (#85 retires it).
 5. A timeout job marks a request still in pending\_approval as timeout after timeoutHours; no PR exists yet, so nothing in Git changes.
 
 Rule changes are PRs to this file and are versioned with the API; every ChangeRequest records the rules version it was evaluated against.
@@ -1962,7 +1964,7 @@ CI must still pass: auto-approval replaces the human review, not the checks.
 - has the cmapi check pass, since the request is approved and the PR head matches the plan hash;
 - records an approvals row with approver auto:\<policy> and an auto\_approved event.
 
-Where branch protection is available, the intended merge requirements are CI and `cmapi/check`. Issue #227 tracks that protection for the config repository. Approval of a namespace request takes place in cmapi. A dry run shows whether the request would be auto-approved and, if not, which guard stopped it.
+Where branch protection is available, the intended merge requirements are CI, `ci/kubeconform` and `ci/kyverno` required from the GitHub Actions app (`checks[].app_id`, #60), and `cmapi/check`. Issue #227 tracks that protection for the config repository. Approval of a namespace request takes place in cmapi. A dry run shows whether the request would be auto-approved and, if not, which guard stopped it.
 
 **Changing the policies.** approval-rules.yaml is owned by approver-platform in CODEOWNERS. A PR that adds or widens a policy reaching prod needs two of them. cmapi\_auto\_approvals\_total{policy, environment} and cmapi\_auto\_approval\_fallbacks\_total{guard} show how often each baseline is used, and which guard sends requests back to humans.
 
@@ -2527,6 +2529,16 @@ scale (`SetDefaults_ResourceList`). The reader may list ServiceAccounts and Role
 them in the namespace. In gitops mode, `awaiting_prune` reads Git main as `watch_sync` does, and a difference that is not a
 removal ends it at `syncTimeout` in `sync_failed` (review of PR #752).
 
+**Every object is read live** (#753 B4; the owner, 2026-12-01: "always read live"). The read gets each object from the API
+server through the cluster's reader (`_live`, `jobs/watch_sync.py`), in every mode, and never consults the watch cache. A
+watch that has missed an event keeps serving the old object until its next relist, 30 minutes away, so a cache hit could
+confirm a cluster that no longer matched the plan, and could keep a removed object present after it was gone. The reader's
+get, and its list of ServiceAccounts and RoleBindings, carry no `resourceVersion`, which the API server answers as "Most
+Recent": "The returned data must be consistent" (Kubernetes, [API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list),
+"Semantics for get and list", fetched 2026-12-01). `resourceVersion="0"` would be "Any", "Always served from _watch cache_",
+so the read never sets it. The watch cache stays for everything else that reads it: the drift view, the lists and capacity.
+Each poll costs one call per planned or removed object: a get, or for a ServiceAccount or RoleBinding a list of the namespace.
+
 **The deliverer's status, as signal** (`delivery.signal`, gitops only): `argocd` reads the Application of
 `delivery.argocd`; `flux` reads the Kustomization of `delivery.flux` (`kustomize.toolkit.fluxcd.io/v1`: its `Ready`
 condition, `lastAppliedRevision` and `lastAttemptedRevision`). The phrase joins each `sync_wait` note and the
@@ -2553,7 +2565,8 @@ watch_sync, every pollInterval:
   main's folder is not the plan --> sync_failed at once ("Git main's folder differs")
   argocd mode only: Argo CD Synced at a revision with the merge, first (unchanged)
   read_plan: Namespace keys, quota hard values by value, LimitRange limits after the server's defaults,
-             each removed object absent; never liveOnlyKeys or adoption.yaml's skip prefixes
+             each removed object absent; never liveOnlyKeys or adoption.yaml's skip prefixes;
+             every object read live from the API server, never from the watch cache (#753)
     matches --> synced
     differs at syncTimeout --> sync_failed, each difference named (event sync_differences)
     only unpruned removals at syncTimeout --> awaiting_prune, an operator's notice --> prune job reads --> synced
@@ -2576,7 +2589,7 @@ cmapi runs fully with no Argo Workflows, no Argo Events and no Argo CD Notificat
 
 Argo CD Notifications ships with OpenShift GitOps, so it is the cheapest to switch on, but it is still switched on per cluster.
 
-**Configuration.** One file, read at startup and on /admin/reload. A cluster's entry in clusters.yaml can override the sync signal, so notifications roll out one cluster at a time.
+**Configuration.** One file, read at startup and on /admin/reload. A cluster's entry in clusters.yaml can override the sync signal, so notifications roll out one cluster at a time. *Not built (#767): an entry takes only `poll`, and another value stops the start (#264).*
 
 ```yaml
 # config/integrations.yaml
@@ -2603,7 +2616,7 @@ events:
     bootstrap: kafka.ephico2real.com:9093
     topic: cmapi.events
 
-# config/clusters.yaml, per cluster
+# config/clusters.yaml, per cluster (not built: notify is #767, and clusters.yaml refuses it until then, #264)
 - clusterId: OCP_GF1
   syncSignal: notify         # this cluster has Argo CD Notifications configured
 ```

@@ -102,7 +102,7 @@ def test_green_host_ci_does_not_excuse_the_workers_own_validator(host_ci):
     assert status(client, keys, rid)["status"] == "failed" and pending(ctx, "apply") is None
 
 
-# The adapter cases of test_github_check_runs.py that are about the PR and the statuses, not the Checks API.
+# The adapter cases of test_github_check_runs.py that are about the PR and host CI (since #60, the Actions jobs), not the Checks API.
 import httpx  # noqa: E402
 
 from cmapi.core.git.base import GitUnavailable  # noqa: E402
@@ -125,12 +125,12 @@ def test_a_refused_read_of_the_pr_itself_raises(code):
         adapter(lambda r: httpx.Response(code, json={"message": "no"})).pr_status(PR)
 
 
-def test_a_refused_later_page_of_statuses_raises():
+def test_a_refused_later_page_of_workflow_runs_raises():
     def handle(request):
         if request.url.path == "/repos/o/r/pulls/7":
             return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": SHA, "ref": PR.branch}})
         if request.url.params.get("page", "1") == "1":
-            return httpx.Response(200, json={"statuses": [{"context": CONTEXT_CMAPI, "state": "success"}]},
+            return httpx.Response(200, json={"workflow_runs": [{"id": 1, "head_sha": SHA}]},
                                   headers={"Link": f'<{API}{request.url.path}?page=2>; rel="next"'})
         return httpx.Response(403, json={"message": "Resource not accessible"})
     with pytest.raises(GitUnavailable, match="403"):

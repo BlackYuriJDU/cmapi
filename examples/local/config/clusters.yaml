@@ -6,5 +6,3 @@ clusters:
     gitopsPath: clusters/OCP_LOCAL
     labels: {region: us-central}
     simulatedCapacity: {cpu: 64, memory: 256Gi}
-overcommit: {cpu: 2.0, memory: 1.25}
-targets: {commitment: {warn: 0.85, critical: 0.95}}

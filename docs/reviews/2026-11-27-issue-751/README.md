@@ -69,8 +69,13 @@ It replaces `confirmed_by_read`'s check of the Namespace and its quota hard valu
 | A planned object of any other kind (the review of 2026-11-30) | It exists. A revert restores whatever Git held, so a plan can hold a kind that the renderer does not write. One that the reader cannot read is a difference, as its removal is (B5) | Everything else of it |
 | A namespaced object, planned or removed, that names another namespace (the same review) | A difference: it is not this request's object, wherever the deliverer put it | |
 
-- The read goes to the watch cache first, then to the reader directly, as before. A removed object counts as absent only
-  when the cache does not hold it and a direct read finds nothing. A read that fails is never absence.
+- **Changed by the owner's decision on B4 (2026-12-01, #753): "always read live".** D2 first read the watch cache, then
+  the reader directly, as base did, so a stale cache hit could confirm. Every object is now read live from the API server
+  through the reader (`_live`, `jobs/watch_sync.py`), and the cache is never consulted for this read. A removed object counts
+  as absent when a live read finds nothing. A get with no `resourceVersion` is "Most Recent": "The returned data must be
+  consistent" (Kubernetes, API concepts, "Semantics for get and list",
+  <https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list>, fetched 2026-12-01). A read
+  that fails is never absence.
 - A cluster that cannot be read (`ClusterUnreachable`) is a wait, as before. Any other failed read of one object is a
   difference that names the object and the error.
 - **Changed in review (reviewer 2, PR #752).** D2 first compared three kinds. The renderer also writes the token issuer's
@@ -248,7 +253,8 @@ Two false `synced` reproduce on head:
 - **B1, Medium.** CRC `apply` leaves an object live when it is removed from a file that stays. It predates this PR, and is next.
 - **B2.** Chart guards: a string acknowledgement passes and an invalid name is accepted, both predating the PR. Per-cluster overrides are not guarded.
 - **B3.** An adoption skip prefix can cover `cmapi.net/`.
-- **B4, owner's call.** A stale watch-cache hit can confirm. D2 reads the cache first, as base did.
+- **B4, owner's call.** A stale watch-cache hit can confirm. D2 reads the cache first, as base did. **Decided 2026-12-01:**
+  always read live (#753); D2 above is changed.
 
 **Runs:**
 - service tests, 8 touched files: head 134 passed, fix 140 passed;

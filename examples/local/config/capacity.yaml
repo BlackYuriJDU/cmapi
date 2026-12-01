@@ -1,0 +1,8 @@
+# The local overcommit and thresholds, in cmapi's own capacity.yaml (docs/18). They sat in clusters.yaml, which holds only
+# `clusters` (#264). Both environments that this instance serves have the same values, as before.
+overcommit:
+  rnd: {cpu: 2.0, memory: 1.25}
+  dev: {cpu: 2.0, memory: 1.25}
+targets:
+  rnd: {commitment: {warn: 0.85, critical: 0.95}}
+  dev: {commitment: {warn: 0.85, critical: 0.95}}

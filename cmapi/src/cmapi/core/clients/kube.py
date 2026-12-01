@@ -335,7 +335,22 @@ class KubeClient:
         return out
 
     def get_object(self, kind: str, namespace: str | None, name: str) -> dict[str, Any] | None:
-        return self.get(f"{resource_path(kind, namespace)}/{name}")
+        collection = resource_path(kind, namespace)
+        path = f"{collection}/{name}"
+        r = self._request("GET", path)
+        if r.status_code == 404:
+            # A proxy or a missing API route can also answer 404. Only a named
+            # Kubernetes NotFound establishes that the object itself is gone.
+            status = self._object(r, path)
+            details = status.get("details")
+            if (status.get("kind") == "Status" and status.get("reason") == "NotFound"
+                    and isinstance(details, dict) and details.get("name") == name
+                    and details.get("kind") == collection.rsplit("/", 1)[-1]):
+                return None
+            raise BadResponse(path, 404, "no NotFound status for the requested object")
+        if r.status_code >= 400:
+            raise self._error(r.status_code, path, r.text)
+        return self._object(r, path)
 
     def watch(self, kind: str, resource_version: str, timeout_seconds: int = 300) -> Iterator[dict[str, Any]]:
         path, _ = RESOURCES[kind]
