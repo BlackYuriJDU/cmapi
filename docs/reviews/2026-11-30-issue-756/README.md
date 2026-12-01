@@ -65,7 +65,7 @@ reference app, has no cluster client, and is unchanged.
 
 ## Tests
 
-`cmapi/tests/service/test_apply_write_scope_756.py` had 13 tests at first; after review it has 8 (see "Review" below):
+`cmapi/tests/service/test_apply_write_scope_756.py` had 13 tests at first; after review it collects 33 cases (8 failed on unmodified head, 25 passed; see "Review" below):
 
 - reviewer 2's eight, with the no-namespace case changed to expect a write into the request's namespace;
 - two PostgreSQL tests of both apply paths (`pr` and `merged`) for the no-namespace case;
