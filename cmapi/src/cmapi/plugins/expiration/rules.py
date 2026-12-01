@@ -31,8 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-import yaml
-
+from cmapi.core.configfile import read_config
 from cmapi.core.errors import Problem
 
 
@@ -124,7 +123,7 @@ class ExpirationRules:
 
     @classmethod
     def load(cls, path: str | Path, allowed_environments: set[str] | None = None) -> "ExpirationRules":
-        return cls(yaml.safe_load(Path(path).read_text()), allowed_environments)
+        return cls(read_config(path, "expiration.yaml"), allowed_environments)
 
     def rules(self, env: str) -> EnvRules:
         r = self.envs.get(env)

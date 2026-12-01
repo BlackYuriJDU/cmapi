@@ -1,0 +1,347 @@
+diff -u a/cmapi/src/cmapi/core/configfile.py b/cmapi/src/cmapi/core/configfile.py
+--- a/cmapi/src/cmapi/core/configfile.py
++++ b/cmapi/src/cmapi/core/configfile.py
+@@ -23,6 +23,10 @@
+ import yaml
+ 
+ _MERGE = "tag:yaml.org,2002:merge"
++# PyYAML's messages that end with a name it took from the file: an alias, a tag or a tag handle. A value written without
++# quotes that starts with * or ! is read as one (YAML 1.2.2, 5.3: "*" denotes an alias node, "!" a node tag), so the name
++# can be a password: `password: *hunter2` gave "found undefined alias 'hunter2'". Only these words of them are shown.
++_NAMES_FILE_TEXT = ("found undefined alias", "found undefined tag handle", "could not determine a constructor for the tag")
+ 
+ 
+ class ConfigError(ValueError):
+@@ -37,18 +41,20 @@
+     """SafeLoader whose value that a standard tag cannot build fails as a YAMLError at that value's line.
+ 
+     SafeConstructor builds a scalar with Python's own types, which raise their own errors: a plain 2026-13-45 raises
+-    ValueError from datetime.date, `!!bool maybe` KeyError (PyYAML 6.0.2, lib/yaml/constructor.py). They carry no line, and a
+-    KeyError's text is the value itself. core/kube_yaml.py's reader of manifests does the same (#680)."""
++    ValueError from datetime.date, `!!bool maybe` KeyError, `!!int ''` IndexError (PyYAML 6.0.2, lib/yaml/constructor.py).
++    They carry no line, and a KeyError's text is the value itself. core/kube_yaml.py's reader of manifests does the same
++    (#680)."""
+ 
+     def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+         try:
+             return super().construct_object(node, deep=deep)
+         except yaml.YAMLError:
+             raise
+-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+-            # The tag's short name and the node's place only: never the value, which is the file's text.
++        except (ValueError, TypeError, LookupError, AttributeError):
++            # The tag's short name and the node's place only: never the value, which is the file's text. `from None`: a
++            # traceback prints each chained error, and the KeyError's text is the value.
+             raise yaml.constructor.ConstructorError(None, None, f"a value that is not a valid {node.tag.rsplit(':', 1)[-1]}",
+-                                                    node.start_mark) from exc
++                                                    node.start_mark) from None
+ 
+ 
+ def _twice_written_keys(node: yaml.Node | None, done: set[int], keys: _ConfigLoader) -> Iterator[str]:
+@@ -82,18 +88,27 @@
+     """The content of the config file `name` and each key it writes twice ("line N: the key 'k' is written twice in one
+     mapping"), for a loader that names them with the file's other problems (clusters.yaml). A text that is not YAML, or
+     that holds a value its tag cannot build (a date such as 2026-13-45), is a ConfigError that names the file and the line,
+-    instead of PyYAML's own error."""
++    instead of PyYAML's own error.
++
++    The ConfigError is raised `from None`. PyYAML's error prints the line of the file where it stopped (yaml/error.py,
++    Mark.__str__), and nothing catches a ConfigError at the start, so Python would print that line, with the values next to
++    the mistake, into the pod's log as the cause of the ConfigError."""
+     try:
+-        twice = list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set(), _ConfigLoader("")))
+-        return yaml.load(text, Loader=_ConfigLoader), twice
++        # The load first: the walk then builds only the keys of a file that SafeLoader could load.
++        content = yaml.load(text, Loader=_ConfigLoader)
++        return content, list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set(), _ConfigLoader("")))
+     except yaml.YAMLError as exc:
+         mark = getattr(exc, "problem_mark", None)
+         where = f"line {mark.line + 1}: " if mark else ""
+-        why = getattr(exc, "problem", None) or exc
+-        raise ConfigError([f"{name}: {where}not YAML that can be read: {why}"]) from exc
+-    except RecursionError as exc:
++        why = str(getattr(exc, "problem", None) or exc)
++        why = next((words for words in _NAMES_FILE_TEXT if why.startswith(words)), why)
++        raise ConfigError([f"{name}: {where}not YAML that can be read: {why}"]) from None
++    except ValueError:
++        # No YAMLError and no line: PyYAML's scanner builds a \U escape with chr(), which refuses a number above 10FFFF.
++        raise ConfigError([f"{name}: not YAML that can be read: an escape such as \\U00110000 that is no character"]) from None
++    except RecursionError:
+         # PyYAML's composer recurses once for each level of nesting, and so does the walk above.
+-        raise ConfigError([f"{name}: not YAML that can be read: nested deeper than cmapi reads"]) from exc
++        raise ConfigError([f"{name}: not YAML that can be read: nested deeper than cmapi reads"]) from None
+ 
+ 
+ def parse_config(text: str, name: str) -> Any:
+diff -u a/cmapi/tests/core/test_configfile_review_781.py b/cmapi/tests/core/test_configfile_review_781.py
+--- /dev/null
++++ b/cmapi/tests/core/test_configfile_review_781.py
+@@ -0,0 +1,102 @@
++"""#781, the review of PR #788: what the config reader (core/configfile.py) shows of a file it refuses, and the local app.
++
++Nothing catches a ConfigError at the start: cmapi.worker.run calls build_context bare, and uvicorn 0.32.1 catches only a
++TypeError of the app factory (uvicorn/config.py, Config.load). So Python prints the error with every error chained to it.
++PyYAML's own error prints the line of the file where it stopped (PyYAML 6.0.2, yaml/error.py, Mark.__str__), and its message
++for an alias or a tag that it does not know ends with that name (composer.py "found undefined alias %r", constructor.py
++"could not determine a constructor for the tag %r"). YAML 1.2.2, 5.3: "*" denotes an alias node and "!" a node tag
++(https://yaml.org/spec/1.2.2/#53-indicator-characters, read 2026-12-01), so a value written without quotes that starts
++with one of them is read as that name.
++"""
++import runpy
++import shutil
++import subprocess
++import sys
++import traceback
++
++import pytest
++
++from cmapi.core.config import load_instance
++from cmapi.core.configfile import ConfigError, parse_config
++
++SECRET = "hunter2-marker"
++
++
++@pytest.mark.parametrize("line, why", [
++    (f"auth: {{clientSecret: {SECRET}, scopes: [}}", "expected the node content, but found '}'"),     # a bracket left open
++    (f"auth: {{clientSecret: {SECRET}, made: 2026-13-45}}", "a value that is not a valid timestamp"),
++    (f"auth: {{enabled: !!bool {SECRET}}}", "a value that is not a valid bool"),      # the KeyError's text is the value
++])
++def test_the_traceback_of_a_refused_file_shows_none_of_its_text(tmp_path, line, why):
++    (tmp_path / "instance.yaml").write_text(f"instance:\n  {line}\n")
++    with pytest.raises(ConfigError) as err:
++        load_instance(tmp_path, tmp_path / "metadata-keys.yaml")
++    assert err.value.problems == [f"instance.yaml: line 2: not YAML that can be read: {why}"]
++    assert SECRET not in "".join(traceback.format_exception(err.value))
++
++
++def test_a_process_that_stops_on_a_refused_file_prints_none_of_its_text(tmp_path):
++    """What the pod's log gets: Python's own report of the error that stopped the process."""
++    (tmp_path / "instance.yaml").write_text(f"instance:\n  auth: {{clientSecret: {SECRET}, scopes: [}}\n")
++    code = "import sys; from cmapi.core.configfile import read_config; read_config(sys.argv[1])"
++    r = subprocess.run([sys.executable, "-c", code, str(tmp_path / "instance.yaml")], capture_output=True, text=True)
++    assert r.returncode == 1 and "instance.yaml: line 2: not YAML that can be read" in r.stderr, r.stderr[-400:]
++    assert SECRET not in r.stderr + r.stdout
++
++
++@pytest.mark.parametrize("value, why", [
++    (f"*{SECRET}", "found undefined alias"),
++    (f"!{SECRET}", "could not determine a constructor for the tag"),
++    (f"!{SECRET}!x", "found undefined tag handle"),
++])
++def test_a_value_read_as_an_alias_or_a_tag_is_not_named(value, why):
++    with pytest.raises(ConfigError) as err:
++        parse_config(f"smtp:\n  password: {value}\n", "integrations.yaml")
++    assert err.value.problems == [f"integrations.yaml: line 2: not YAML that can be read: {why}"]
++    assert SECRET not in "".join(traceback.format_exception(err.value))
++
++
++@pytest.mark.parametrize("source, problem", [
++    ("limit: !!int ''", "line 2: not YAML that can be read: a value that is not a valid int"),               # IndexError
++    ("!!seq scalar: value", "line 2: not YAML that can be read: found unhashable key"),      # TypeError, from the walk
++    # ValueError from chr() in PyYAML's scanner: no line. clusters.yaml had this as a ConfigError before #781 (#772).
++    (r'name: "\U00110000"', r"not YAML that can be read: an escape such as \U00110000 that is no character"),
++])
++def test_a_file_that_python_refuses_is_a_config_error(source, problem):
++    with pytest.raises(ConfigError) as err:
++        parse_config("other: ok\n" + source, "sample.yaml")
++    assert err.value.problems == [f"sample.yaml: {problem}"]
++
++
++# ---- examples/local, the reference app, reads its clusters.yaml and capacity.yaml through the reader too
++
++@pytest.mark.parametrize("name, source, key", [
++    ("clusters.yaml", "clusters: {}\nclusters: {}", "clusters"),
++    ("capacity.yaml", "overcommit: {}\novercommit: {}", "overcommit"),
++])
++def test_the_local_capacity_adapter_refuses_a_key_written_twice(ex, monkeypatch, tmp_path, name, source, key):
++    monkeypatch.syspath_prepend(str(ex / "local"))
++    from adapters import SimulatedCapacity
++
++    clusters = tmp_path / "clusters.yaml"
++    clusters.write_text("clusters: {}")
++    (tmp_path / "capacity.yaml").write_text("{}")
++    (tmp_path / name).write_text(source)
++    with pytest.raises(ConfigError) as err:
++        SimulatedCapacity(str(clusters), None)
++    assert err.value.problems == [f"{name}: line 2: the key {key!r} is written twice in one mapping"]
++
++
++def test_the_local_app_refuses_a_cluster_key_written_twice(ex, monkeypatch, tmp_path):
++    local = ex / "local"
++    shutil.copy(local / "app.py", tmp_path)
++    shutil.copytree(local / "config", tmp_path / "config")
++    (tmp_path / "config/clusters.yaml").write_text("clusters: {}\nclusters: {}")
++    monkeypatch.syspath_prepend(str(local))
++    import adapters
++
++    # The app builds its Git folder right after it reads clusters.yaml: without the refusal it stops here, and builds none.
++    monkeypatch.setattr(adapters, "LocalGit", lambda *args: pytest.fail("the app went on with clusters.yaml read by safe_load"))
++    with pytest.raises(ConfigError) as err:
++        runpy.run_path(str(tmp_path / "app.py"))
++    assert err.value.problems == ["clusters.yaml: line 2: the key 'clusters' is written twice in one mapping"]
+diff -u a/docs/18-configuration.md b/docs/18-configuration.md
+--- a/docs/18-configuration.md
++++ b/docs/18-configuration.md
+@@ -34,7 +34,7 @@
+ 2. cmapi reads the files one time, at start. A reload is not built: the permission `admin:reload` exists and no route uses it (`docs/14`, "What is not built"). A change takes effect when the pods start again. The chart does that: each pod carries a hash of the ConfigMap as an annotation (`deploy/helm/cmapi/templates/api.yaml`, `worker.yaml`).
+ 3. Every file below is read by one reader, `core/configfile.py` (#781). YAML 1.2.2 defines a mapping as an unordered set of key/value pairs "with the restriction that each of the keys is unique" ([3.2.1.1, Nodes](https://yaml.org/spec/1.2.2/#3211-nodes), read 2026-12-01), and PyYAML does not check it: its `construct_mapping` runs `mapping[key] = value` for each pair, so the last value of a key written twice stays and nothing is said ([PyYAML 6.0.2, `constructor.py` L132-L145](https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145), read 2026-12-01). An auto-approval policy written `enabled: false` and then `enabled: true` would load as enabled. So the reader stops the start with a `ConfigError` that names the file and the line:
+    - **A key written twice in one mapping.** Two keys are one key when the loaded mapping would keep only one of them: a quoted `"dev"` and a plain `dev`, `1` and `01`, `true` and `yes`. A key that a merge brings (`<<: *base`) and the mapping writes again is not one: it overrides, as YAML's merge key does, and a mapping may merge more than once.
+-   - **A file that is not YAML**, or a value that its tag cannot build, such as the date `2026-13-45`. The message names the type, never the value.
++   - **A file that is not YAML**, or a value that its tag cannot build, such as the date `2026-13-45`. The message names the type, never the value, and the error that stops the process carries no line of the file's text. An alias or a tag that PyYAML does not know is not named either: a value written without quotes that starts with `*` or `!` is read as one.
+ 
+    Kubernetes objects are not configuration and have their own readers: the files of a namespace folder and the rendered manifests (`core/kube_yaml.py`) and the policy bundle (`core/policybundle.py`).
+ 4. The files that the loader reads, and what happens when one is missing:
+diff -u a/examples/local/adapters.py b/examples/local/adapters.py
+--- a/examples/local/adapters.py
++++ b/examples/local/adapters.py
+@@ -20,6 +20,7 @@
+ import yaml
+ 
+ from cmapi.core.capacity import CapacitySettings
++from cmapi.core.configfile import read_config
+ from cmapi.core.ports import CapacityResult, Finding, PrRef
+ from cmapi.core.tiers import qty
+ 
+@@ -206,8 +207,8 @@
+ class SimulatedCapacity:
+     def __init__(self, clusters_yaml: str, cluster: KubeCluster):
+         path = Path(clusters_yaml)
+-        self.clusters = yaml.safe_load(path.read_text())["clusters"]
+-        self.capacity = CapacitySettings(yaml.safe_load(path.with_name("capacity.yaml").read_text()))
++        self.clusters = read_config(path)["clusters"]
++        self.capacity = CapacitySettings(read_config(path.with_name("capacity.yaml")))
+         self.k = cluster
+ 
+     def check(self, cluster_id: str, environment: str, cpu_delta: float, memory_delta: float) -> CapacityResult:
+diff -u a/examples/local/app.py b/examples/local/app.py
+--- a/examples/local/app.py
++++ b/examples/local/app.py
+@@ -37,6 +37,7 @@
+ from adapters import KubeCluster, LocalGit, LocalValidator, SimulatedCapacity
+ from cmapi.core.approvals import ApprovalLedger
+ from cmapi.core.config import load_instance
++from cmapi.core.configfile import read_config
+ from cmapi.core.errors import Problem
+ from cmapi.core.identity.checks import resolve_requester
+ from cmapi.core.identity.claims import Identity
+@@ -51,7 +52,7 @@
+ 
+ HERE = Path(__file__).resolve().parent
+ CFG = load_instance(HERE / "config", HERE / "config/metadata-keys.yaml")
+-CLUSTERS = yaml.safe_load((HERE / "config/clusters.yaml").read_text())["clusters"]
++CLUSTERS = read_config(HERE / "config/clusters.yaml")["clusters"]
+ ISSUER = CFG.raw_instance["instance"]["auth"]["issuer"]
+ AUDIENCE = CFG.raw_instance["instance"]["auth"]["audience"]
+ JWKS = jwt.PyJWKClient(f"{ISSUER}/protocol/openid-connect/certs", cache_keys=True, lifespan=600)
+diff -u a/cmapi/src/cmapi/core/config.py b/cmapi/src/cmapi/core/config.py
+--- a/cmapi/src/cmapi/core/config.py
++++ b/cmapi/src/cmapi/core/config.py
+@@ -38,7 +38,7 @@
+ from cmapi.core.authz import DEFAULT_GROUP_PATH, RolePolicy, check_group_path
+ from cmapi.core.cluster_tokens import TokenPolicy
+ from cmapi.core.clustertls import ClusterTLSSettings
+-from cmapi.core.configfile import ConfigError, parse_config
++from cmapi.core.configfile import ConfigError, parse_config, read_text
+ from cmapi.core.errors import Problem
+ from cmapi.core.giturl import GitConfigError, parse_remote
+ from cmapi.core.http_settings import DEFAULT_MAX_REQUEST_BODY_BYTES, parse_http
+@@ -88,7 +88,7 @@
+ def _read(path: Path, name: str) -> tuple[dict, str]:
+     """The content of one config file, and the hash of its text. A key written twice or a text that is not YAML is a
+     ConfigError naming `name` and the line (core/configfile.py, #781)."""
+-    text = path.read_text()
++    text = read_text(path, name)
+     return parse_config(text, name) or {}, hashlib.sha256(text.encode()).hexdigest()[:16]
+ 
+ 
+diff -u a/cmapi/src/cmapi/core/configfile.py b/cmapi/src/cmapi/core/configfile.py
+--- a/cmapi/src/cmapi/core/configfile.py
++++ b/cmapi/src/cmapi/core/configfile.py
+@@ -120,7 +120,19 @@
+     return content
+ 
+ 
++def read_text(path: str | Path, name: str) -> str:
++    """The text of the config file at `path`. YAML is UTF-8 text here (YAML 1.2.2, 5.2: a processor "must support the UTF-8
++    and UTF-16 character encodings", and UTF-8 is the default), read as such whatever the process's locale is. A file in
++    another encoding, such as one saved as Latin-1 with an accented letter in a comment, is a ConfigError that names the file
++    and the line, instead of a UnicodeDecodeError that names neither."""
++    try:
++        return Path(path).read_text(encoding="utf-8")
++    except UnicodeDecodeError as exc:
++        line = exc.object[:exc.start].count(b"\n") + 1
++        raise ConfigError([f"{name}: line {line}: not UTF-8 text"]) from None
++
++
+ def read_config(path: str | Path, name: str | None = None) -> Any:
+     """The content of the config file at `path`, named `name` in each problem (the file's own name when not given)."""
+-    path = Path(path)
+-    return parse_config(path.read_text(), name or path.name)
++    name = name or Path(path).name
++    return parse_config(read_text(path, name), name)
+diff -u a/cmapi/src/cmapi/core/registry.py b/cmapi/src/cmapi/core/registry.py
+--- a/cmapi/src/cmapi/core/registry.py
++++ b/cmapi/src/cmapi/core/registry.py
+@@ -48,7 +48,7 @@
+ from cmapi.core.clients.redact import order_forms, redact, secret_forms
+ from cmapi.core.clients.trust import Trust, file_context, require_https, trusted_context, valid_server_name
+ from cmapi.core.cluster_tokens import READER_IDENTITY, ReaderGrant, TokenPolicy
+-from cmapi.core.configfile import ConfigError, document
++from cmapi.core.configfile import ConfigError, document, read_text
+ from cmapi.core.errors import Problem
+ from cmapi.core.observability import CLUSTER_STATUS, CLUSTER_TLS_INSECURE, cluster_http_call, log, set_token_expiry
+ from cmapi.core.sync import MODES as DELIVERY_MODES
+@@ -322,7 +322,7 @@
+                   token_defaults: TokenPolicy = TokenPolicy()) -> dict[str, ClusterPolicy]:
+     """The clusters.yaml entries, each checked. A problem anywhere stops the start (ConfigError) with every problem of the
+     file's shape named, and the first problem of each entry that has one."""
+-    raw, twice = document(path.read_text(), "clusters.yaml")     # core/configfile.py, every config file's reader (#781)
++    raw, twice = document(read_text(path, "clusters.yaml"), "clusters.yaml")     # every config file's reader (#781)
+     items, problems = _entries(raw)
+     problems = twice + problems
+     out: dict[str, ClusterPolicy] = {}
+diff -u a/cmapi/tests/core/test_configfile_review_781.py b/cmapi/tests/core/test_configfile_review_781.py
+--- a/cmapi/tests/core/test_configfile_review_781.py
++++ b/cmapi/tests/core/test_configfile_review_781.py
+@@ -17,7 +17,7 @@
+ import pytest
+ 
+ from cmapi.core.config import load_instance
+-from cmapi.core.configfile import ConfigError, parse_config
++from cmapi.core.configfile import ConfigError, parse_config, read_config
+ 
+ SECRET = "hunter2-marker"
+ 
+@@ -68,6 +68,16 @@
+     assert err.value.problems == [f"sample.yaml: {problem}"]
+ 
+ 
++def test_a_file_that_is_not_utf8_is_a_config_error_with_its_line(tmp_path):
++    """A file saved as Latin-1: before, a UnicodeDecodeError that named no file left the loader."""
++    path = tmp_path / "instance.yaml"
++    path.write_bytes("instance:\n  name: nonprod   # caf\u00e9\n".encode("latin-1"))
++    for load in (lambda: load_instance(tmp_path, tmp_path / "metadata-keys.yaml"), lambda: read_config(path)):
++        with pytest.raises(ConfigError) as err:
++            load()
++        assert err.value.problems == ["instance.yaml: line 2: not UTF-8 text"]
++
++
+ # ---- examples/local, the reference app, reads its clusters.yaml and capacity.yaml through the reader too
+ 
+ @pytest.mark.parametrize("name, source, key", [
+diff -u a/cmapi/tests/service/test_clusters_review_772.py b/cmapi/tests/service/test_clusters_review_772.py
+--- a/cmapi/tests/service/test_clusters_review_772.py
++++ b/cmapi/tests/service/test_clusters_review_772.py
+@@ -165,3 +165,12 @@
+     guide = (ROOT / "docs/20-cluster-token-renewal.md").read_text()
+     source = guide.split("# clusters.yaml, one cluster\n")[1].split("```")[0]
+     assert load(tmp_path, source)["OCP_GF15"].cluster_tokens.duration == 3600
++
++
++def test_a_file_that_is_not_utf8_is_a_config_error(tmp_path):
++    """#781's review: a clusters.yaml saved as Latin-1 was a UnicodeDecodeError that named no file."""
++    path = tmp_path / "clusters.yaml"
++    path.write_bytes("clusters:\n  CRC: {environment: dev}   # caf\u00e9\n".encode("latin-1"))
++    with pytest.raises(ConfigError) as e:
++        load_policies(path, {"dev", "prod"})
++    assert e.value.problems == ["clusters.yaml: line 2: not UTF-8 text"]

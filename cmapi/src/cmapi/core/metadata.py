@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import re2
-import yaml
 
+from cmapi.core.configfile import read_config
 from cmapi.core.errors import Problem
 
 # Kubernetes' key and label-value syntax (IsLabelKey, IsValidLabelValue), as text so that the API document's schema
@@ -889,7 +889,7 @@ class MetadataKeys:
 
     @classmethod
     def load(cls, path: str | Path) -> "MetadataKeys":
-        return cls(yaml.safe_load(Path(path).read_text()))
+        return cls(read_config(path, "metadata-keys.yaml"))
 
     # ---- classes
     @staticmethod

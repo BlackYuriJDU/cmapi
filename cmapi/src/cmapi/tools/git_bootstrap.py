@@ -116,8 +116,8 @@ def main(argv: list[str]) -> None:
 
 
 def _repo_from_config(s: Any) -> list[str]:
-    import yaml
-    inst = yaml.safe_load((s.config_dir / "instance.yaml").read_text())["instance"]
+    from cmapi.core.configfile import read_config
+    inst = read_config(s.config_dir / "instance.yaml")["instance"]
     return inst["git"]["repository"].split("/")
 
 
