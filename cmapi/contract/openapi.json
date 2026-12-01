@@ -27877,7 +27877,7 @@
     },
     "/api/v1/requests/{request_id}:reject": {
       "post": {
-        "description": "Rejects a pending request with a comment, which the requester sees. Releases the namespace lock.\n\n**Requires** `requests:reject`.",
+        "description": "Rejects a pending request with a comment, which the requester sees. Releases the namespace lock. The rejecter is\nchecked as an approver is: in an approving group that the request still needs, not its requester where the environment\nforbids self-approval, and not a person who approved it. One rejection ends the request.\n\n**Requires** `requests:reject`.",
         "operationId": "requests_reject",
         "parameters": [
           {
@@ -28068,6 +28068,15 @@
                       "title": "forbidden",
                       "type": "https://cmapi.ephico2real.com/problems/forbidden"
                     }
+                  },
+                  "not-eligible": {
+                    "value": {
+                      "code": "not-eligible",
+                      "detail": "Not in an approving group still needed",
+                      "status": 403,
+                      "title": "not eligible",
+                      "type": "https://cmapi.ephico2real.com/problems/not-eligible"
+                    }
                   }
                 },
                 "schema": {
@@ -28075,7 +28084,7 @@
                 }
               }
             },
-            "description": "The caller may not do this, or not in this environment.\n\nCodes: `forbidden`, `environment-forbidden`."
+            "description": "The caller may not do this, or not in this environment.\n\nCodes: `forbidden`, `not-eligible`, `environment-forbidden`."
           },
           "404": {
             "content": {
@@ -28102,6 +28111,15 @@
             "content": {
               "application/problem+json": {
                 "examples": {
+                  "already-approved": {
+                    "value": {
+                      "code": "already-approved",
+                      "detail": "This person already approved the request, and a person decides a request once",
+                      "status": 409,
+                      "title": "already approved",
+                      "type": "https://cmapi.ephico2real.com/problems/already-approved"
+                    }
+                  },
                   "not-pending": {
                     "value": {
                       "code": "not-pending",
@@ -28110,6 +28128,15 @@
                       "title": "not pending",
                       "type": "https://cmapi.ephico2real.com/problems/not-pending"
                     }
+                  },
+                  "self-approval": {
+                    "value": {
+                      "code": "self-approval",
+                      "detail": "Requesters cannot reject their own request here; :cancel withdraws it",
+                      "status": 409,
+                      "title": "self approval",
+                      "type": "https://cmapi.ephico2real.com/problems/self-approval"
+                    }
                   }
                 },
                 "schema": {
@@ -28117,7 +28144,7 @@
                 }
               }
             },
-            "description": "It conflicts with the current state of the object, of an open request or of the Idempotency-Key.\n\nCodes: `not-pending`."
+            "description": "It conflicts with the current state of the object, of an open request or of the Idempotency-Key.\n\nCodes: `not-pending`, `already-approved`, `self-approval`."
           },
           "413": {
             "content": {

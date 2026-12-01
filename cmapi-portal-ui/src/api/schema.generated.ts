@@ -1108,7 +1108,9 @@ export interface paths {
         put?: never;
         /**
          * Reject a request
-         * @description Rejects a pending request with a comment, which the requester sees. Releases the namespace lock.
+         * @description Rejects a pending request with a comment, which the requester sees. Releases the namespace lock. The rejecter is
+         *     checked as an approver is: in an approving group that the request still needs, not its requester where the environment
+         *     forbids self-approval, and not a person who approved it. One rejection ends the request.
          *
          *     **Requires** `requests:reject`.
          */
@@ -16217,7 +16219,7 @@ export interface operations {
             /**
              * @description The caller may not do this, or not in this environment.
              *
-             *     Codes: `forbidden`, `environment-forbidden`.
+             *     Codes: `forbidden`, `not-eligible`, `environment-forbidden`.
              */
             403: {
                 headers: {
@@ -16243,7 +16245,7 @@ export interface operations {
             /**
              * @description It conflicts with the current state of the object, of an open request or of the Idempotency-Key.
              *
-             *     Codes: `not-pending`.
+             *     Codes: `not-pending`, `already-approved`, `self-approval`.
              */
             409: {
                 headers: {

@@ -84,7 +84,7 @@ class Database:
             return str(exc)
 
 
-REQUIRED_REVISION = "0013"    # the operations API reads 0013's operations and operation_steps (#26); 0012: placement (#21)
+REQUIRED_REVISION = "0014"    # a rejection writes 0014's approvals.decision (#780); 0013: operations (#26); 0012: placement (#21)
 
 
 FUTURE_REVISION = re.compile(r"([0-9]{4})(?:_[a-z0-9_]+)?")   # the repository's convention: four digits, counting up
