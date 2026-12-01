@@ -8,13 +8,13 @@ The database is PostgreSQL through CloudNativePG, or an existing PostgreSQL serv
 
 | Table | One row is | Written by | Read by |
 |---|---|---|---|
-| `change_requests` | One write to a namespace: its plan, its approval rule, its requester, its pull request and its state | The API when a write is submitted (`RequestRepo.insert`, `core/db/repo.py:164`), then the API and the worker on each state change (`RequestRepo.move`, `repo.py:197`) | The request routes, the worker jobs, the KPI report |
-| `request_events` | One state change or note of a request, in order | `RequestRepo.event` and `RequestRepo.move` (`repo.py:192-197`) | `GET /api/v1/requests/{request_id}/events` |
-| `approvals` | One approval of one request by one person | `RequestRepo.record_approval` (`repo.py:255`) | The approval ledger (`repo.py:241`) |
-| `jobs` | One unit of work for the worker, with its lease | `JobRepo.enqueue` (`repo.py:271`) | The worker: `JobRepo.claim` (`repo.py:284`) |
-| `audit_events` | One recorded action: who, what and on which target | `AuditRepo.record` (`repo.py:343`) | No route reads it yet. `AuditRepo.recent` exists (`repo.py:347`) |
-| `jwks_keys` | The last good signing keys of one issuer | `DbKeyStore.save` (`repo.py:384`) | `DbKeyStore.load` (`repo.py:379`), when a pod starts while Keycloak does not answer |
-| `admin_switches` | One switch of the instance, for example `auto-approval`, with who set it | `SwitchRepo.set` (`repo.py:365`) | `SwitchRepo.get` (`repo.py:355`), for the admin view. Each approval decision reads the value with `SwitchRepo.value` (`repo.py:359`), in the caller's transaction when it has one |
+| `change_requests` | One write to a namespace: its plan, its approval rule, its requester, its pull request and its state | The API when a write is submitted (`RequestRepo.insert`, `core/db/repo.py:166`), then the API and the worker on each state change (`RequestRepo.move`, `repo.py:199`) | The request routes, the worker jobs, the KPI report |
+| `request_events` | One state change or note of a request, in order | `RequestRepo.event` and `RequestRepo.move` (`repo.py:194-199`) | `GET /api/v1/requests/{request_id}/events` |
+| `approvals` | One decision of one person on one request: an approval or, since migration `0014`, a rejection (#780) | `RequestRepo.record_approval` (`repo.py:257`) and `RequestRepo.record_rejection` (`repo.py:268`) | The approval ledger (`repo.py:243`), which reads the approvals only (`repo.py:85`) |
+| `jobs` | One unit of work for the worker, with its lease | `JobRepo.enqueue` (`repo.py:280`) | The worker: `JobRepo.claim` (`repo.py:293`) |
+| `audit_events` | One recorded action: who, what and on which target | `AuditRepo.record` (`repo.py:352`) | No route reads it yet. `AuditRepo.recent` exists (`repo.py:356`) |
+| `jwks_keys` | The last good signing keys of one issuer | `DbKeyStore.save` (`repo.py:393`) | `DbKeyStore.load` (`repo.py:388`), when a pod starts while Keycloak does not answer |
+| `admin_switches` | One switch of the instance, for example `auto-approval`, with who set it | `SwitchRepo.set` (`repo.py:374`) | `SwitchRepo.get` (`repo.py:364`), for the admin view. Each approval decision reads the value with `SwitchRepo.value` (`repo.py:368`), in the caller's transaction when it has one |
 | `approval_notifications` | One notice that a channel recorded for a request | The worker job `channel_notify` (`jobs/channel_notify.py:30`) | The same job, to send a notice only once |
 | `expiration_notices` | One expiry notice for a namespace | No code writes it yet. The job `expire_check` is not built | No code reads it yet |
 | `policy_rejections` | One refusal of cmapi before Git on one UTC day, or Kyverno's warnings on a plan that became a request (#302) | `RejectionRepo.record` (`core/rejections.py`), from the namespace routes, `_submit` and the job `pr_checks`; pruned by the job `rejections_prune` | `GET /api/v1/policies/rejections` |
@@ -28,7 +28,7 @@ The database is PostgreSQL through CloudNativePG, or an existing PostgreSQL serv
 ```text
 change_requests (request_id)
   |-- request_events.request_id          many events for one request
-  |-- approvals.request_id               many approvals for one request, one for each person
+  |-- approvals.request_id               many decisions for one request, one for each person
   |-- jobs.request_id                    many jobs for one request; a job can have no request
   |-- approval_notifications.request_id  many notices for one request
   |-- policy_rejections.request_id       many stored findings for one request; a refusal before a request has none
@@ -54,10 +54,11 @@ These indexes and constraints carry correctness. The code relies on each of them
 |---|---|---|
 | One open request for each namespace | The partial unique index `uq_cr_open_namespace` on `(cluster_id, namespace)`, for the eight open states (six in migration `0001`, and `applied` and `merge_failed` added by `0005`) | Migration `0001`, line 57, and `0005` |
 | One request for each idempotency key of a caller | The partial unique index `uq_cr_idempotency_caller` on `(idempotency_sub, idempotency_key)`, the caller's (#592), and the check `ck_cr_idempotency_caller`: a row with a key names its caller, so no keyed row escapes the index, whose NULLs are distinct. Migration `0009` (#603) dropped the requester's index `uq_cr_idempotency`, which release 1 kept for 0007 pods. So a person may use a key that a service holds for them, and gets a request of their own (docs/12) | Migrations `0008` and `0009` |
-| One approval for each person on a request | The unique index `uq_approvals_person` on `(request_id, approver_sub)` | Migration `0002` |
+| One decision for each person on a request: a person who approved cannot then reject (409 `already-approved`, #779) | The unique index `uq_approvals_person` on `(request_id, approver_sub)` | Migration `0002` |
+| A decision is an approval or a rejection, and each row from before the column is an approval | The check `ck_approvals_decision` on `decision IN ('approve', 'reject')`, and the column's default `'approve'`. Only an approval fills a slot (`RequestRepo.approvals`). The downgrade refuses while a rejection is stored | Migration `0014` |
 | An approval says which approving group it counted for | `approvals.counted_for`. Each new approval writes the column again for each approval of the request, because the ledger can move an earlier approval to another slot. It is null for an approval from before the column | Migration `0004` |
-| One pending job for each kind, request and payload kind. A job with no request counts the request as empty. A second `enqueue` with the same three values does nothing (`JobRepo.enqueue`, `repo.py:271`) | The partial unique index `uq_jobs_pending` on `(kind, coalesce(request_id, ''), coalesce(payload->>'kind', ''))`, for rows with no `done_at` | Migration `0001`, line 108 |
-| A worker that lost its lease cannot commit | `jobs.lease_generation` increases at each claim, and the commit checks it | Migration `0003`, `JobRepo.assert_lease` (`repo.py:297`) |
+| One pending job for each kind, request and payload kind. A job with no request counts the request as empty. A second `enqueue` with the same three values does nothing (`JobRepo.enqueue`, `repo.py:280`) | The partial unique index `uq_jobs_pending` on `(kind, coalesce(request_id, ''), coalesce(payload->>'kind', ''))`, for rows with no `done_at` | Migration `0001`, line 108 |
+| A worker that lost its lease cannot commit | `jobs.lease_generation` increases at each claim, and the commit checks it | Migration `0003`, `JobRepo.assert_lease` (`repo.py:306`) |
 | A requester is a person or a service | The check `ck_cr_requester_kind` | Migration `0001`, line 54 |
 | A hold is released with its reason, or not at all | The check `ck_resv_released`: `released_at` and `released_why` are both set or both null. `released_why` is the state the request moved to (`synced`, `rejected`, `cancelled`, `timeout`, `failed`, `superseded`, `sync_failed`) or `expired`. No code writes `observed` (docs/02's list): each reader stops counting a hold from its own watch, and the row stays active until the lifecycle releases it | Migration `0011` |
 | Two requests cannot both take a cluster's last headroom | Not an index: the advisory lock of the cluster (`ReservationRepo.lock_cluster`, `repo.py`), taken in the transaction that checks a hold and writes it. The partial index `idx_resv_active` keeps the sum of a cluster's active holds cheap | Migration `0011`, #62 |
@@ -156,14 +157,15 @@ Sources: `core/lifecycle.py` for the lifecycle names, and each `repo.event(` cal
 
 ### `approvals`
 
-One row is one approval. A person can approve one time (`uq_approvals_person`).
+One row is one decision of one person on one request: an approval, or a rejection (#780; docs/01, "Each decision is an approvals row and an audit event"). A person decides a request once (`uq_approvals_person`). A rejection ends the request, so a request has at most one.
 
 | Column | What it holds |
 |---|---|
 | `approver_sub`, `username` | The approver's token subject and username |
 | `groups` | The approver's groups from the token, as full paths, sorted. An approving group of the rule counts when its path (`identity.groupPath` applied to the short name) is in this list |
-| `counted_for` | The short name of the approving group whose slot this approval fills (`approver-platform`, for example). `RequestRepo.record_approval` writes it for each approval of the request after each new approval, because the matching of approvers to slots can move an earlier approval. Null for an approval from before migration `0004`. The self-service rate reads it (`docs/17`) |
-| `comment` | The approver's comment, an empty text when none |
+| `decision` | `approve` or `reject` (migration `0014`). The default `approve` makes each row from before the column an approval, and each insert of an earlier release's pod during a rolling update one too |
+| `counted_for` | For an approval, the short name of the approving group whose slot it fills (`approver-platform`, for example). `RequestRepo.record_approval` writes it for each approval of the request after each new approval, because the matching of approvers to slots can move an earlier approval. For a rejection, the group of the open seat that the rejecter would have filled, by the same matching (`ApprovalLedger.reject`). Null for an approval from before migration `0004`. The self-service rate reads it (`docs/17`); it counts `synced` requests only, and a rejected request is never synced |
+| `comment` | The approver's comment, an empty text when none. A rejection's comment is required |
 | `relayed_by` | The client that relayed the approval, when a channel relayed it. No route accepts a relayed approval yet (`docs/14`) |
 | `at` | The time of the approval |
 
@@ -257,7 +259,7 @@ The owner's rule, 2026-11-13: "we can use postgress for cache as well if needed 
 | Shared state | Where it is | Expiry |
 |---|---|---|
 | The copy of the signing keys | `jwks_keys`, one row for each issuer, replaced at each good fetch | None. A newer fetch replaces the row |
-| The idempotency records | `change_requests.idempotency_key`, `idempotency_fingerprint` and `idempotency_sub` | 24 hours from the creation of the request, by the database's `now()`. The caller's lookup clears the caller's older key (`RequestRepo.by_idempotency`, `core/db/repo.py:127`, #142, #603). Another caller's expired key stays on its row, and never replays, until its own caller sends it again |
+| The idempotency records | `change_requests.idempotency_key`, `idempotency_fingerprint` and `idempotency_sub` | 24 hours from the creation of the request, by the database's `now()`. The caller's lookup clears the caller's older key (`RequestRepo.by_idempotency`, `core/db/repo.py:129`, #142, #603). Another caller's expired key stays on its row, and never replays, until its own caller sends it again |
 | The lock of a namespace | The index `uq_cr_open_namespace` | The request leaves the open states |
 | The work queue | `jobs`, claimed with a lease | `locked_until` |
 
@@ -274,7 +276,7 @@ The figure is `docs/diagrams/data-model/source.html`, drawn to diagram-kit's `/v
 Written by `scripts/db-schema-doc.py` from the test database of the service suite (PostgreSQL 16 on `127.0.0.1:55432`, macOS, 2026-11-13; written again on 2026-11-23 for migrations `0008` (#592) and `0009` (#603), and on 2026-11-26 for `0011` (#62) and `0012` (#21)). The test `tests/service/test_data_model_doc.py` fails when this part differs from the database. To write it again: `CMAPI_DATABASE_URL=... python scripts/db-schema-doc.py`, and replace the text between the two marker lines.
 
 <!-- schema:begin -->
-Migration head: `0012`. Tables: 14.
+Migration head: `0014`. Tables: 14.
 
 ### `admin_switches`
 
@@ -339,9 +341,11 @@ Migration head: `0012`. Tables: 14.
 | `relayed_by` | varchar(100) | yes |  |
 | `at` | timestamptz | no | `now()` |
 | `counted_for` | varchar(100) | yes |  |
+| `decision` | varchar(10) | no | `'approve'::character varying` |
 
 | Constraint or index | Kind | Definition |
 |---|---|---|
+| `ck_approvals_decision` | Check | `CHECK (((decision)::text = ANY ((ARRAY['approve'::character varying, 'reject'::character varying])::text[])))` |
 | `approvals_request_id_fkey` | Foreign key | `FOREIGN KEY (request_id) REFERENCES change_requests(request_id)` |
 | `approvals_pkey` | Primary key | `PRIMARY KEY (id)` |
 | `idx_approvals_request` | Index | `btree (request_id)` |

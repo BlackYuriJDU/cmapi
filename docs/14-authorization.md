@@ -110,11 +110,11 @@ The steps below are in the order of the code. The first step that refuses ends t
 <!-- markdownlint-disable MD033 -->
 <picture>
   <source srcset="diagrams/authorization-decision/authorization-decision.light.png">
-  <img alt="cmapi decides a request in five ordered steps: the token, the claims, the permission, the environment limit and, for an approval only, who can approve. Each step that refuses ends the request with one problem code." src="diagrams/authorization-decision/authorization-decision.light.png">
+  <img alt="cmapi decides a request in five ordered steps: the token, the claims, the permission, the environment limit and, for an approval or a rejection only, who can decide. Each step that refuses ends the request with one problem code." src="diagrams/authorization-decision/authorization-decision.light.png">
 </picture>
 <!-- markdownlint-enable MD033 -->
 
-*The order is the order of the code. Steps 1 to 4 run for each route that needs a permission. Step 5 runs for an approval only.*
+*The order is the order of the code. Steps 1 to 4 run for each route that needs a permission. Step 5 runs for an approval or a rejection only.*
 
 ```text
 request with a bearer token
@@ -122,7 +122,7 @@ request with a bearer token
   2 the claims          roles of this client, groups, sub, employee_id
   3 the permission   -> no: 403 forbidden
   4 the environment  -> no: 403 environment-forbidden
-  5 approvals only   -> no: 409 self-approval, 409 already-approved, 403 not-eligible
+  5 decisions only   -> no: 409 self-approval, 409 already-approved, 403 not-eligible   (:approve and :reject)
   the route runs
 ```
 
@@ -179,7 +179,7 @@ A role can have a list of environments. The route checks the permission again wh
 | Read the namespaces of a cluster | The cluster's environment | `cmapi/src/cmapi/plugins/namespaces/router.py:196`, `:237` |
 | List the adoption candidates or the skipped namespaces, or adopt a namespace (#739: `namespaces:write`) | The cluster's environment | `cmapi/src/cmapi/plugins/adoption/router.py:57`, `cmapi/src/cmapi/core/pipeline.py:707` |
 | Read one request, its events or its approval status | The request's environment | `cmapi/src/cmapi/routers/requests.py:103`, `:116`, `:130` |
-| Approve, reject, cancel, retry or revert a request | The request's environment | `requests.py:154`, `:188`, `:206`, `:233`, `:267` |
+| Approve, reject, cancel, retry or revert a request | The request's environment | `requests.py:154`, `:192`, `:216`, `:243`, `:277` |
 | Confirm a prune | The request's environment | `cmapi/src/cmapi/routers/admin.py:136` |
 | List requests | Only the environments where the caller has `requests:read` | `requests.py:29` |
 | List quotas | Only the environments where the caller has `objects:read` | `cmapi/src/cmapi/plugins/quotas/__init__.py:62` |
@@ -198,17 +198,19 @@ If a role gives the permission in another environment only, the answer is 403 `e
 
 The tests `test_environment_role_cannot_*` cover each route group (`test_review_c_authz.py:124-187`). Before #141 (BUG-30), an approval in another environment answered `forbidden`. It now answers `environment-forbidden`, as a rejection does (`test_an_approval_in_another_environment_says_so_like_a_rejection`).
 
-### Step 5: who can approve
+### Step 5: who can approve or reject
 
-An approval has more checks than the permission (`approvals.py:337-364`). They are in this order:
+An approval and a rejection have more checks than the permission, the same for both (`approvals.py:364-386`, `ApprovalLedger._eligible`; #779). Before #779 a rejection had only the permission in the environment, so an approver in no approving group of the request could veto it. The request is locked first. The checks are in this order; between the first and the second, a request that is not `pending_approval` gets 409 `not-pending`:
 
 | Check | Refusal |
 |---|---|
-| The caller has `requests:approve` in the environment of the request (`requests.py:154`) | 403 `environment-forbidden` |
-| The caller has not approved this request before | 409 `already-approved` |
-| The caller did not file the request for another person, and does not own the client that filed it | 409 `self-approval`, "The operation starter or client owner cannot approve" |
-| The caller is not the requester, unless the rule has `selfApproval: true` | 409 `self-approval`, "Requesters cannot approve their own request here" |
+| The caller has `requests:approve`, or `requests:reject` for a rejection, in the environment of the request (`requests.py:154`, `:192`) | 403 `environment-forbidden` |
+| The caller has not approved this request before: a person decides a request once, and an approval is not turned into a rejection | 409 `already-approved` |
+| The caller did not file the request for another person, and does not own the client that filed it | 409 `self-approval`, "The operation starter or client owner cannot approve" (or "reject") |
+| The caller is not the requester, unless the rule has `selfApproval: true` | 409 `self-approval`, "Requesters cannot approve their own request here"; a rejection's detail adds that `:cancel` withdraws it |
 | The caller is in an approving group that the request still needs | 403 `not-eligible`, with the groups that are still needed |
+
+A rejection that passes ends the request, and its approvals row records the group whose open seat the caller would have filled (`counted_for`, with `decision` reject; docs/16). The tests are in `test_reject_decision_779_780.py`.
 
 An approval rule names a group by its short name, for example `approver-platform`. The path template makes the full path, and the check compares it with the `groups` claim. A request keeps the path that it was decided under, so a change of the template does not move the approvers of an open request (`cmapi/src/cmapi/core/db/repo.py:36-44`). The tests are `test_self_approval_refused_when_the_environment_forbids_it` and `test_submitter_cannot_approve_what_it_filed_on_behalf_of_someone` (`test_review_c_authz.py:202-212`).
 
@@ -283,7 +285,7 @@ When a person calls, cmapi records the request under the caller of the token. Th
 
 | Value | Where it comes from | Where it is kept |
 |---|---|---|
-| `sub` | The claim `sub` (`claims.py:70`) | The database. Self-approval compares it (`approvals.py:355-356`) |
+| `sub` | The claim `sub` (`claims.py:70`) | The database. Self-approval compares it (`approvals.py:378-380`) |
 | Username | The claim `preferred_username` (`claims.py:78`) | The database, and as a label of the namespace (`claims.py:3-5`) |
 | `email` | The claim `email` (`claims.py:74`) | The database |
 | `employee_id` | The claim `employee_id` (`claims.py:78`) | The database |
@@ -298,7 +300,7 @@ A person calls as themselves. If a person sends `onBehalfOf`, cmapi refuses with
 A shared human account, for example `cmapi.requester`, that submits for many people is not in the design. A person cannot use `onBehalfOf` (`checks.py:74-78`), so a shared account would be recorded as the requester. It would have three effects:
 
 - Attribution is lost. Each request would carry the `sub` and the username of the shared account, and not those of the person.
-- The self-approval check fails. The check compares `sub` values (`approvals.py:355-356`). The requester would carry the `sub` of the shared account. A person who submits through it and then approves with their own account has another `sub`, so the check would not refuse.
+- The self-approval check fails. The check compares `sub` values (`approvals.py:378-380`). The requester would carry the `sub` of the shared account. A person who submits through it and then approves with their own account has another `sub`, so the check would not refuse.
 - The employee ID record is lost. The token of the shared account has one `employee_id`, or none, and a person's write needs one when the instance requires it (`checks.py:79-81`).
 
 A tool that must act for people has its own path: see the next section.
@@ -321,7 +323,7 @@ A tool signs in with the client credentials grant. It is a service client, or an
 | The tool sends `onBehalfOf`: a username or an employee ID | cmapi looks the value up in the directory. The person must be enabled, or the answer is 422 `unknown-user`. The person is recorded as the requester and the tool as the caller. The request is recorded as automated | `checks.py:89-95` |
 | A person sends `onBehalfOf` | 422 `on-behalf-of-not-allowed` | `checks.py:74-78`; `problem_docs.py:104` |
 
-Self-approval uses the requester and the submitter. The ledger refuses the requester as approver: `requester_sub` is the `sub` of the named person (`checks.py:49-53`, `pipeline.py:865`, `approvals.py:355-356`). It also refuses the submitter, which is the `sub` of the tool, unless the approval rule has `selfApproval: true` (`cmapi/src/cmapi/core/db/repo.py:247-249`, `approvals.py:353-354`). The record keeps the submitter in `submittedBySub`, and the response leaves it out (`checks.py:59-64`, `views.py:25-27`).
+Self-approval uses the requester and the submitter. The ledger refuses the requester as approver: `requester_sub` is the `sub` of the named person (`checks.py:49-53`, `pipeline.py:865`, `approvals.py:378-380`). It also refuses the submitter, which is the `sub` of the tool, unless the approval rule has `selfApproval: true` (`cmapi/src/cmapi/core/db/repo.py:249-251`, `approvals.py:376-377`). The record keeps the submitter in `submittedBySub`, and the response leaves it out (`checks.py:59-64`, `views.py:25-27`).
 
 With `onBehalfOf`, cmapi trusts the tool to name the person. The directory proves that the person exists and is enabled. It does not prove that the person signed in.
 
@@ -358,16 +360,16 @@ Each refusal is an RFC 9457 problem with the media type `application/problem+jso
 | 401 | `unauthenticated` | No token, or the token failed a check of step 1 | Get a new token for this instance |
 | 403 | `forbidden` | No role in the token gives the permission, or one of the two cases below | Read `GET /api/v1/me`. Ask for membership of the group that gives the role |
 | 403 | `environment-forbidden` | A role gives the permission, but not in this environment | Use the instance or the role for that environment |
-| 403 | `not-eligible` | The caller is in no approving group that the request still needs | Another approver must act |
+| 403 | `not-eligible` | The caller is in no approving group that the request still needs, on `:approve` or `:reject` | Another approver must act |
 | 409 | `self-approval` | The caller is the requester, the starter of the operation or the owner of the client | Another approver must act |
-| 409 | `already-approved` | The caller approved this request before | No action |
+| 409 | `already-approved` | The caller approved this request before, and now approves or rejects it | No action. Another approver of a group still needed can reject it, and the requester or an operator can cancel it |
 | 503 | `idp-unavailable` | The signing keys cannot be read and the key of this token is not cached | Try again after `retryAfter` seconds |
 
 The code `forbidden` has two more causes. Each is a refusal of the code, not of step 3, so the detail names it:
 
 | Cause | Detail | Source |
 |---|---|---|
-| A caller cancels a request that is not theirs and does not hold `namespaces:protect` in its environment | "Only the requester or an operator can cancel" | `cmapi/src/cmapi/core/lifecycle.py:125`, `cmapi/src/cmapi/routers/requests.py:211` |
+| A caller cancels a request that is not theirs and does not hold `namespaces:protect` in its environment | "Only the requester or an operator can cancel" | `cmapi/src/cmapi/core/lifecycle.py:125`, `cmapi/src/cmapi/routers/requests.py:221` |
 | A write sets or removes an operator-only label or annotation (`cmapi.net/protected`, `do-not-delete`) and the caller does not hold `namespaces:protect` in the environment | "Needs namespaces:protect in <environment>. Keys: <keys>." (the cluster's environment, #532) | `cmapi/src/cmapi/core/metadata.py:1405` |
 
 The ledger also refuses a relay client without `approvals:relay` with this code ("Relay client lacks approvals:relay", `cmapi/src/cmapi/core/approvals.py:347`), but no route can reach it: the approve route in `routers/requests.py` passes no relay to `ApprovalLedger.approve` (see "What is not built").

@@ -1,34 +1,4 @@
 {
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|337-364": [
-  "    def approve(self, approver: Identity, *, permitted: bool | None = None, relay: Identity | None = None,",
-  "                relay_permitted: bool | None = None, comment: str = \"\") -> bool:",
-  "        \"\"\"approver is the eligible person; relay is the channel client (approvals:relay) if any.",
-  "",
-  "        permitted / relay_permitted: whether the instance's role policy grants requests:approve (in",
-  "        this request's environment) and approvals:relay. None falls back to the built-in roles.",
-  "        \"\"\"",
-  "        if relay is not None:",
-  "            ok = relay_permitted if relay_permitted is not None else \"approvals:relay\" in builtin_permissions(relay)",
-  "            if not ok:",
-  "                raise Problem.forbidden(\"Relay client lacks approvals:relay\")",
-  "        ok = permitted if permitted is not None else \"requests:approve\" in builtin_permissions(approver)",
-  "        if not ok:",
-  "            raise Problem.forbidden(\"Missing permission requests:approve for this environment\")",
-  "        if approver.sub in {e[\"sub\"] for e in self.entries}:",
-  "            raise Problem.conflict(\"already-approved\", \"This person already approved the request\")",
-  "        if approver.sub in self.client_owner_subs or approver.sub == self.operation_starter_sub:",
-  "            raise Problem.conflict(\"self-approval\", \"The operation starter or client owner cannot approve\")",
-  "        if approver.sub == self.requester_sub and not self.requirement.self_approval:",
-  "            raise Problem.conflict(\"self-approval\", \"Requesters cannot approve their own request here\")",
-  "        entry = {\"sub\": approver.sub, \"username\": approver.username, \"groups\": frozenset(approver.groups),",
-  "                 \"comment\": comment, \"relayedBy\": relay.client_id if relay else None}",
-  "        if len(self._assign(self.entries + [entry])) <= len(self._assign(self.entries)):",
-  "            raise Problem.forbidden(f\"Not in an approving group still needed: \"",
-  "                                    f\"{[r['group'] for r in self.remaining()]}\", code=\"not-eligible\")",
-  "        self.entries.append(entry)",
-  "        return self.met",
-  ""
- ],
  "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|344-347": [
   "        if relay is not None:",
   "            ok = relay_permitted if relay_permitted is not None else \"approvals:relay\" in builtin_permissions(relay)",
@@ -38,13 +8,39 @@
  "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|347-347": [
   "                raise Problem.forbidden(\"Relay client lacks approvals:relay\")"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|353-354": [
-  "        if approver.sub in self.client_owner_subs or approver.sub == self.operation_starter_sub:",
-  "            raise Problem.conflict(\"self-approval\", \"The operation starter or client owner cannot approve\")"
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|364-386": [
+  "    def _eligible(self, person: Identity, verb: str, permitted: bool | None, entry: dict[str, Any]) -> int:",
+  "        \"\"\"The checks of a decision, approve or reject, in docs/14's order; returns the seat the person would fill.",
+  "",
+  "        A rejection takes the checks of an approval (docs/01, \"Approval of record\"; #779): only a person whose approval could",
+  "        count now may veto the request, and a person decides a request once.\"\"\"",
+  "        permission = f\"requests:{verb}\"",
+  "        ok = permitted if permitted is not None else permission in builtin_permissions(person)",
+  "        if not ok:",
+  "            raise Problem.forbidden(f\"Missing permission {permission} for this environment\")",
+  "        if person.sub in {e[\"sub\"] for e in self.entries}:",
+  "            raise Problem.conflict(\"already-approved\", \"This person already approved the request\"",
+  "                                   + (\"\" if verb == \"approve\" else \", and a person decides a request once\"))",
+  "        if person.sub in self.client_owner_subs or person.sub == self.operation_starter_sub:",
+  "            raise Problem.conflict(\"self-approval\", f\"The operation starter or client owner cannot {verb}\")",
+  "        if person.sub == self.requester_sub and not self.requirement.self_approval:",
+  "            raise Problem.conflict(\"self-approval\", f\"Requesters cannot {verb} their own request here\"",
+  "                                   + (\"\" if verb == \"approve\" else \"; :cancel withdraws it\"))",
+  "        before, after = self._assign(self.entries), self._assign(self.entries + [entry])",
+  "        if len(after) <= len(before):",
+  "            raise Problem.forbidden(f\"Not in an approving group still needed: \"",
+  "                                    f\"{[r['group'] for r in self.remaining()]}\", code=\"not-eligible\")",
+  "        # The person is tried last and the matching grew, so the augmenting path that grew it starts at them: they hold a seat.",
+  "        return next(si for si, pi in after.items() if pi == len(self.entries))"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|355-356": [
-  "        if approver.sub == self.requester_sub and not self.requirement.self_approval:",
-  "            raise Problem.conflict(\"self-approval\", \"Requesters cannot approve their own request here\")"
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|376-377": [
+  "        if person.sub in self.client_owner_subs or person.sub == self.operation_starter_sub:",
+  "            raise Problem.conflict(\"self-approval\", f\"The operation starter or client owner cannot {verb}\")"
+ ],
+ "docs/14-authorization.md|cmapi/src/cmapi/core/approvals.py|378-380": [
+  "        if person.sub == self.requester_sub and not self.requirement.self_approval:",
+  "            raise Problem.conflict(\"self-approval\", f\"Requesters cannot {verb} their own request here\"",
+  "                                   + (\"\" if verb == \"approve\" else \"; :cancel withdraws it\"))"
  ],
  "docs/14-authorization.md|cmapi/src/cmapi/core/auth.py|156-158": [
   "        IDP_UNAVAILABLE.inc()",
@@ -322,7 +318,7 @@
   "any namespace name (outside the reserved ones) in the environments that role covers; approval rules decide what needs approval,",
   "and approving groups (Keycloak groups) decide who may approve."
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/db/repo.py|247-249": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/db/repo.py|249-251": [
   "        submitter = (row.requester or {}).get(\"submittedBySub\")",
   "        ledger = ApprovalLedger(req, requester_sub=row.requester_sub,",
   "                                operation_starter_sub=None if req.self_approval else submitter)"
@@ -648,19 +644,19 @@
  "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|154-154": [
   "        c.cfg.roles.require(who, \"requests:approve\", row.env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|188-188": [
+ "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|192-192": [
   "        c.cfg.roles.require(who, \"requests:reject\", row.env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|206-206": [
+ "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|216-216": [
   "        c.cfg.roles.require(who, \"requests:cancel\", row.env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|211-211": [
+ "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|221-221": [
   "                  actor_is_operator=c.cfg.roles.is_operator(who, row.env))"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|233-233": [
+ "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|243-243": [
   "        c.cfg.roles.require(who, \"requests:retry\", row.env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|267-267": [
+ "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|277-277": [
   "        c.cfg.roles.require(who, \"requests:retry\", row.env)"
  ],
  "docs/14-authorization.md|cmapi/src/cmapi/routers/requests.py|29-29": [
@@ -1048,13 +1044,13 @@
  "docs/16-data-model.md|cmapi/src/cmapi/core/db/models.py|20-20": [
   "OPEN_STATES = (\"pending_approval\", \"approved\", \"pr_open\", \"applied\", \"merge_failed\", \"merged\", \"awaiting_prune\", \"sync_failed\")"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|127-127": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|129-129": [
   "    def by_idempotency(self, caller_sub: str, key: str) -> ChangeRequestRow | None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|164-164": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|166-166": [
   "    def insert(self, row: ChangeRequestRow, first_event: E, by: str, note: str = \"\") -> ChangeRequestRow:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|192-197": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|194-199": [
   "    def event(self, row: ChangeRequestRow, event: str, by: str, note: str = \"\", detail: Mapping[str, Any] | None = None) -> None:",
   "        self.s.add(RequestEventRow(request_id=row.request_id, event=event, status=row.status, by=by, note=note,",
   "                                   detail=dict(detail) if detail else None))",
@@ -1062,44 +1058,50 @@
   "",
   "    def move(self, row: ChangeRequestRow, event: E, by: str, note: str = \"\", **kw: Any) -> S:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|197-197": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|199-199": [
   "    def move(self, row: ChangeRequestRow, event: E, by: str, note: str = \"\", **kw: Any) -> S:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|241-241": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|243-243": [
   "    def ledger(self, row: ChangeRequestRow) -> ApprovalLedger | None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|255-255": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|257-257": [
   "    def record_approval(self, row: ChangeRequestRow, who: Identity, comment: str, relayed_by: str | None,"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|271-271": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|268-268": [
+  "    def record_rejection(self, row: ChangeRequestRow, who: Identity, comment: str, decided_for: str) -> None:"
+ ],
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|280-280": [
   "    def enqueue(self, kind: str, *, request_id: str | None = None, cluster_id: str = \"\", delay: float = 0,"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|284-284": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|293-293": [
   "    def claim(self, worker_id: str, lease_seconds: int = 300) -> JobRow | None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|297-297": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|306-306": [
   "    def assert_lease(self, job_id: int, worker_id: str, generation: int) -> None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|343-343": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|352-352": [
   "    def record(self, actor: Identity, action: str, target: str, detail: Mapping[str, Any] | None = None) -> None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|347-347": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|356-356": [
   "    def recent(self, limit: int = 200) -> list[AuditEventRow]:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|355-355": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|364-364": [
   "    def get(self, name: str) -> dict[str, Any] | None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|359-359": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|368-368": [
   "    def value(self, name: str) -> dict[str, Any] | None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|365-365": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|374-374": [
   "    def set(self, name: str, value: Mapping[str, Any], by: str) -> None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|379-379": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|388-388": [
   "    def load(self, issuer: str) -> list[dict[str, Any]] | None:"
  ],
- "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|384-384": [
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|393-393": [
   "    def save(self, issuer: str, keys: list[dict[str, Any]]) -> None:"
+ ],
+ "docs/16-data-model.md|cmapi/src/cmapi/core/db/repo.py|85-85": [
+  "    def approvals(self, request_id: str) -> list[ApprovalRow]:"
  ],
  "docs/16-data-model.md|cmapi/src/cmapi/core/identity/claims.py|55-60": [
   "    def record(self) -> dict[str, Any]:",
