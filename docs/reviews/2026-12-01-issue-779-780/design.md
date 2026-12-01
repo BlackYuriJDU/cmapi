@@ -127,6 +127,19 @@ have been checked against approvals that another transaction was changing. The c
 - `openapi.json`, docs/04 and the portal's `schema.generated.ts`, from the repository's generators. `samples.json` is
   unchanged: the samples test passes on it, and rewriting it would only move run-dependent values.
 
+## Tests
+
+On the Mac, PostgreSQL 16, database `cmapi_t779`; no cluster.
+
+- `cmapi/tests/core/test_approvals.py`: before (main 307daf98), 3 failed (`ApprovalLedger` has no `reject`) and 36 passed;
+  after, 39 passed.
+- `cmapi/tests/service/test_reject_decision_779_780.py`: before, all 6 failed (the three refusal tests at the reject's 200,
+  the approver-then-reject test, the row test with no approvals row, the migration test with no `0014`); after, 7 passed,
+  with `test_a_database_at_0012_is_behind_this_code`, added after the before-run.
+- `cmapi/tests/service/test_decisions_story_18.py` (story #18, from PR #784): Opal's refused reject beside her refused
+  approve (every table unchanged, `decision_state`), and the rejection's approvals row in the reject block. Before (main
+  5d15e215), 1 failed (the reject answered 200) and 2 passed; after, 3 passed.
+
 ## What is not changed
 
 - The audit event of a decision: its `detail` is `{"comment": ...}` for both, as before.
