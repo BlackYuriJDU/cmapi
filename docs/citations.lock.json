@@ -1535,7 +1535,7 @@
   "        authorization runs before the 404 (measured on CRC, #302 design A).\"\"\"",
   "        r = self._request(\"GET\", f\"/apis/{group_version}\")"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|402-402": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|417-417": [
   "    KINDS = (\"Namespace\", \"ResourceQuota\", \"LimitRange\")"
  ],
  "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/nodes.py|114-114": [
@@ -1695,7 +1695,7 @@
   "                self._check_import(st, items)",
   "            return st.view()"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/sync.py|188-188": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/sync.py|191-191": [
   "        app = self.client.get(f\"/apis/argoproj.io/v1alpha1/namespaces/{self.namespace}/applications/{self.application}\")"
  ],
  "docs/21-usage-from-thanos.md|cmapi/src/cmapi/jobs/watch_sync.py|168-168": [
