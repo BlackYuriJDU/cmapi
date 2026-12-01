@@ -118,7 +118,9 @@ def test_a_document_with_nothing_in_it_has_no_cluster(tmp_path, source):
     ("clusters:\n\tCRC: {}\n", "clusters.yaml: line 2: not YAML that can be read"),
     ("clusters: {[a, b]: {}}", "clusters.yaml: line 1: not YAML that can be read: found unhashable key"),
     ("clusters: {}\n---\nclusters: {}\n", "clusters.yaml: line 2: not YAML that can be read"),
-    ("clusters: {CRC: {environment: dev, labels: {day: 2026-13-45}}}", "clusters.yaml: not YAML that can be read"),
+    # #781: the shared reader names the line of a value that its tag cannot build, too.
+    ("clusters: {CRC: {environment: dev, labels: {day: 2026-13-45}}}",
+     "clusters.yaml: line 1: not YAML that can be read: a value that is not a valid timestamp"),
 ])
 def test_a_file_that_is_not_yaml_is_a_config_error(tmp_path, source, message):
     refused(tmp_path, source, message)

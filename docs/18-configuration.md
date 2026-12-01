@@ -32,7 +32,12 @@ cmapi targets **OpenShift 4.18 and later** on the hub and onboarded OpenShift cl
 
 1. `load_instance` reads `instance.yaml` and the files below it, and checks each file against the others. It collects every problem and stops the process with all of them (`ConfigError`, `core/config.py`).
 2. cmapi reads the files one time, at start. A reload is not built: the permission `admin:reload` exists and no route uses it (`docs/14`, "What is not built"). A change takes effect when the pods start again. The chart does that: each pod carries a hash of the ConfigMap as an annotation (`deploy/helm/cmapi/templates/api.yaml`, `worker.yaml`).
-3. The files that the loader reads, and what happens when one is missing:
+3. Every file below is read by one reader, `core/configfile.py` (#781). YAML 1.2.2 defines a mapping as an unordered set of key/value pairs "with the restriction that each of the keys is unique" ([3.2.1.1, Nodes](https://yaml.org/spec/1.2.2/#3211-nodes), read 2026-12-01), and PyYAML does not check it: its `construct_mapping` runs `mapping[key] = value` for each pair, so the last value of a key written twice stays and nothing is said ([PyYAML 6.0.2, `constructor.py` L132-L145](https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145), read 2026-12-01). An auto-approval policy written `enabled: false` and then `enabled: true` would load as enabled. So the reader stops the start with a `ConfigError` that names the file and the line:
+   - **A key written twice in one mapping.** Two keys are one key when the loaded mapping would keep only one of them: a quoted `"dev"` and a plain `dev`, `1` and `01`, `true` and `yes`. A key that a merge brings (`<<: *base`) and the mapping writes again is not one: it overrides, as YAML's merge key does, and a mapping may merge more than once.
+   - **A file that is not YAML**, or a value that its tag cannot build, such as the date `2026-13-45`. The message names the type, never the value.
+
+   Kubernetes objects are not configuration and have their own readers: the files of a namespace folder and the rendered manifests (`core/kube_yaml.py`) and the policy bundle (`core/policybundle.py`).
+4. The files that the loader reads, and what happens when one is missing:
 
 | File | Needed | If the file is missing |
 |---|---|---|
@@ -1157,6 +1162,7 @@ A site sets its own values in `deploy/environments/<site>.yaml`, and passes the 
 | CRC reads usage from Thanos, with the reader's namespaced grants in `openshift-monitoring` (#22) | `docs/reviews/2026-11-26-crc-usage-thanos/README.md` |
 | The reader's own Thanos grants in the baseline for every OpenShift cluster, never `cluster-monitoring-view` or a grant to everyone, and the import check of them (#724) | `docs/reviews/2026-11-26-reader-thanos-baseline/README.md` |
 | Kyverno in audit by default; cmapi's own checks refuse (#342) | `docs/reviews/2026-11-17-issue-342/` |
+| A key written twice in any config file stops the start, with the file and the line (#781) | This file, "How cmapi reads its configuration"; the finding in `docs/reviews/2026-12-01-issue-264/reviewer-2-fable.md` |
 
 ## The bot account on each host
 

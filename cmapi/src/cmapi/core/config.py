@@ -1,6 +1,8 @@
 """Loads one instance's configuration and checks the files against each other.
 
-Each file is validated by its own module; this module adds the checks no single file can make:
+Every file is read by core/configfile.py, so a key written twice in one mapping, or a text that is not YAML, stops the
+start with the file and the line (#781). Each file is validated by its own module; this module adds the checks no single
+file can make:
 
 - every environment a file names is one the instance serves (instance.yaml allowedEnvironments);
 - expiration.yaml never names prod;
@@ -31,13 +33,12 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-import yaml
-
 from cmapi.core.adoption import AdoptionSettings
 from cmapi.core.approvals import ApprovalRules
 from cmapi.core.authz import DEFAULT_GROUP_PATH, RolePolicy, check_group_path
 from cmapi.core.cluster_tokens import TokenPolicy
 from cmapi.core.clustertls import ClusterTLSSettings
+from cmapi.core.configfile import ConfigError, parse_config
 from cmapi.core.errors import Problem
 from cmapi.core.giturl import GitConfigError, parse_remote
 from cmapi.core.http_settings import DEFAULT_MAX_REQUEST_BODY_BYTES, parse_http
@@ -47,12 +48,6 @@ from cmapi.core.policy import PolicySettings
 from cmapi.core.ratelimit import DEFAULTS as DEFAULT_RATE_LIMITS, Limit, parse_rate_limits
 from cmapi.core.tiers import CatalogError, TierCatalog
 from cmapi.plugins.expiration.rules import ExpirationRules
-
-
-class ConfigError(ValueError):
-    def __init__(self, problems: list[str]):
-        super().__init__("invalid instance configuration:\n  " + "\n  ".join(problems))
-        self.problems = problems
 
 
 @dataclass
@@ -90,21 +85,23 @@ def environment_not_served(cfg: InstanceConfig, env: str) -> Problem:
     return Problem.unprocessable("environment-not-served", f"{env} is not served by the {cfg.name} instance", **urls)
 
 
-def _read(path: Path) -> tuple[dict, str]:
+def _read(path: Path, name: str) -> tuple[dict, str]:
+    """The content of one config file, and the hash of its text. A key written twice or a text that is not YAML is a
+    ConfigError naming `name` and the line (core/configfile.py, #781)."""
     text = path.read_text()
-    return yaml.safe_load(text) or {}, hashlib.sha256(text.encode()).hexdigest()[:16]
+    return parse_config(text, name) or {}, hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def load_instance(config_dir: str | Path, metadata_keys: str | Path) -> InstanceConfig:
     d = Path(config_dir)
     problems: list[str] = []
-    inst, h_inst = _read(d / "instance.yaml")
+    inst, h_inst = _read(d / "instance.yaml", "instance.yaml")
     me = inst["instance"]
     allowed = set(me["allowedEnvironments"])
     hashes = {"instance.yaml": h_inst}
 
     def build(name: str, fn):
-        raw, h = _read(d / name)
+        raw, h = _read(d / name, name)
         hashes[name] = h
         try:
             return fn(raw)
@@ -123,7 +120,7 @@ def load_instance(config_dir: str | Path, metadata_keys: str | Path) -> Instance
     tiers = build("tiers.yaml", lambda r: TierCatalog(r, allowed))
     expiration = build("expiration.yaml", lambda r: ExpirationRules(r, allowed))
     roles = build("authz-roles.yaml", lambda r: RolePolicy(r, allowed))
-    mk_raw, mk_h = _read(Path(metadata_keys))
+    mk_raw, mk_h = _read(Path(metadata_keys), "metadata-keys.yaml")
     hashes["metadata-keys.yaml"] = mk_h
     try:
         metadata = MetadataKeys(mk_raw)

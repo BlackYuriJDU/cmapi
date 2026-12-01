@@ -1,0 +1,111 @@
+"""The one reader of cmapi's own configuration files, and ConfigError, the error that stops the start (#781).
+
+YAML 1.2.2, 3.2.1.1, defines a mapping as an unordered set of key/value node pairs "with the restriction that each of the
+keys is unique" (https://yaml.org/spec/1.2.2/#3211-nodes, read 2026-12-01). PyYAML 6.0.2 does not check it: its
+`construct_mapping` runs `mapping[key] = value` for each pair, so of a key written twice the last value stays and nothing is
+said (https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145, read 2026-12-01). Read that way, an
+approval policy that writes `enabled` twice, `false` first, loads as enabled, and a role that writes `permissions` twice
+keeps only the second list. #264's review found it in clusters.yaml; #781 moved the check here, for every config file.
+
+Every file of cmapi's configuration is read with `read_config` or `parse_config`: instance.yaml and each file that
+load_instance builds (core/config.py), clusters.yaml (core/registry.py, through `document`), the optional files of
+build_context (core/context.py) and each file module's own `load`. Kubernetes objects are not configuration and are not read
+here: a namespace folder and a rendered manifest are read by core/kube_yaml.py, the policy bundle by core/policybundle.py.
+
+This module imports PyYAML alone. core/config.py imports the module of every file, and each of them reads through this one,
+so ConfigError lives here and core/config.py re-exports it.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Iterator
+
+import yaml
+
+_MERGE = "tag:yaml.org,2002:merge"
+
+
+class ConfigError(ValueError):
+    """An instance configuration that cmapi cannot run with: each problem names its file. At the start it stops cmapi."""
+
+    def __init__(self, problems: list[str]):
+        super().__init__("invalid instance configuration:\n  " + "\n  ".join(problems))
+        self.problems = problems
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    """SafeLoader whose value that a standard tag cannot build fails as a YAMLError at that value's line.
+
+    SafeConstructor builds a scalar with Python's own types, which raise their own errors: a plain 2026-13-45 raises
+    ValueError from datetime.date, `!!bool maybe` KeyError (PyYAML 6.0.2, lib/yaml/constructor.py). They carry no line, and a
+    KeyError's text is the value itself. core/kube_yaml.py's reader of manifests does the same (#680)."""
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        try:
+            return super().construct_object(node, deep=deep)
+        except yaml.YAMLError:
+            raise
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            # The tag's short name and the node's place only: never the value, which is the file's text.
+            raise yaml.constructor.ConstructorError(None, None, f"a value that is not a valid {node.tag.rsplit(':', 1)[-1]}",
+                                                    node.start_mark) from exc
+
+
+def _twice_written_keys(node: yaml.Node | None, done: set[int], keys: _ConfigLoader) -> Iterator[str]:
+    """Each key that a mapping of the file writes twice, with its line.
+
+    This reads the nodes that `yaml.compose` returns, where each mapping still holds the pairs as the file writes them. A
+    key that a merge (`<<: *base`) brings and the mapping writes again is therefore not a duplicate, and still overrides;
+    and a second `<<` is not one either, since SafeLoader applies every merge of a mapping.
+
+    Two keys are one key when the loaded mapping would keep only one of them: their values as SafeLoader builds them (with
+    `keys`) are equal. So a quoted "dev" and a plain dev are one key, and so are 1 and 01, as they are one entry of the dict
+    that `safe_load` returns."""
+    if node is None or id(node) in done:       # an alias (`*base`) is the node of its anchor: read once
+        return
+    done.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        seen: set[Any] = set()
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.tag != _MERGE:
+                built = keys.construct_object(key)
+                if built in seen:
+                    yield f"line {key.start_mark.line + 1}: the key {key.value!r} is written twice in one mapping"
+                seen.add(built)
+            yield from _twice_written_keys(value, done, keys)
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            yield from _twice_written_keys(item, done, keys)
+
+
+def document(text: str, name: str) -> tuple[Any, list[str]]:
+    """The content of the config file `name` and each key it writes twice ("line N: the key 'k' is written twice in one
+    mapping"), for a loader that names them with the file's other problems (clusters.yaml). A text that is not YAML, or
+    that holds a value its tag cannot build (a date such as 2026-13-45), is a ConfigError that names the file and the line,
+    instead of PyYAML's own error."""
+    try:
+        twice = list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set(), _ConfigLoader("")))
+        return yaml.load(text, Loader=_ConfigLoader), twice
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f"line {mark.line + 1}: " if mark else ""
+        why = getattr(exc, "problem", None) or exc
+        raise ConfigError([f"{name}: {where}not YAML that can be read: {why}"]) from exc
+    except RecursionError as exc:
+        # PyYAML's composer recurses once for each level of nesting, and so does the walk above.
+        raise ConfigError([f"{name}: not YAML that can be read: nested deeper than cmapi reads"]) from exc
+
+
+def parse_config(text: str, name: str) -> Any:
+    """The content of the config file `name`, from its text. A key written twice in one mapping, or a text that is not
+    YAML, is a ConfigError that names the file and each line."""
+    content, twice = document(text, name)
+    if twice:
+        raise ConfigError([f"{name}: {problem}" for problem in twice])
+    return content
+
+
+def read_config(path: str | Path, name: str | None = None) -> Any:
+    """The content of the config file at `path`, named `name` in each problem (the file's own name when not given)."""
+    path = Path(path)
+    return parse_config(path.read_text(), name or path.name)
