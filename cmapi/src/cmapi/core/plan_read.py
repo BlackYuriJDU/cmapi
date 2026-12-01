@@ -109,6 +109,14 @@ def removed_objects(namespace: str, files: Mapping[str, str | None],
     return [i for i in before if i not in planned and i[0] != "Namespace"]
 
 
+def _elsewhere(ident: tuple[str, str | None, str], namespace: str) -> bool:
+    """A namespaced object whose file names another namespace than the request's. The planner counts every object of a
+    folder as its namespace's (core/render/manifests.py keeps a ResourceQuota "as Git holds it"), so a read of the namespace
+    the file names would confirm an object that the request's namespace does not have. Apply mode's prune refuses the same
+    object (core/sync.py PruneRefused): a request deletes in its own namespace only."""
+    return ident[0] != "Namespace" and ident[1] != namespace
+
+
 _MILLI = Decimal("0.001")
 
 
@@ -232,6 +240,10 @@ def read_plan(get: Getter, namespace: str, files: Mapping[str, str | None], prev
     - Each LimitRange: spec.limits item by item, after the API server's defaults (defaulted_limit).
     - Each ServiceAccount: present. Each RoleBinding: its roleRef and subjects.
     - A planned object marked for deletion (metadata.deletionTimestamp) is a difference, not a match.
+    - A planned object of any other kind (a revert restores whatever Git held): present. One that cannot be read is a
+      difference, as its removal is. Nothing is confirmed that was not read.
+    - A namespaced object, planned or removed, that names another namespace than the request's is a difference: it is not
+      this request's object, wherever the deliverer put it.
     - Each object the previous folder holds and the plan does not, by kind, namespace and name: absent. A file rename that
       keeps the object is no removal.
 
@@ -258,13 +270,18 @@ def read_plan(get: Getter, namespace: str, files: Mapping[str, str | None], prev
     before = {_identity(d, namespace): d for d in _docs(previous or {})}
     out: list[Difference] = []
     counts = dict.fromkeys(_ORDER, 0)
+    others = 0
     for doc in planned:
         ident = _identity(doc, namespace)
         kind = ident[0]
-        if kind not in counts:
-            continue
-        counts[kind] += 1
         obj = f"{kind}/{ident[2]}"
+        if _elsewhere(ident, namespace):
+            out.append(Difference(obj, "metadata.namespace", ident[1], namespace))
+            continue
+        if kind in counts:
+            counts[kind] += 1
+        else:
+            others += 1                  # a kind the renderer does not write: read, so present or a difference
         live, failed = read(ident)
         if failed:
             out.append(failed)
@@ -284,6 +301,9 @@ def read_plan(get: Getter, namespace: str, files: Mapping[str, str | None], prev
                                   {k: live.get(k) for k in ("roleRef", "subjects")}))
     removed = removed_objects(namespace, files, previous)
     for ident in removed:
+        if _elsewhere(ident, namespace):
+            out.append(Difference(f"{ident[0]}/{ident[2]}", "metadata.namespace", ident[1], namespace))
+            continue
         live, failed = read(ident)
         if failed:
             out.append(failed)
@@ -295,6 +315,8 @@ def read_plan(get: Getter, namespace: str, files: Mapping[str, str | None], prev
     grants = [_count(counts[k], k) for k in ("ServiceAccount", "RoleBinding") if counts[k]]
     if grants:
         compared += f", as do {' and '.join(grants)}"
+    if others:
+        compared += f", and {_count(others, 'object')} of another kind {'is' if others == 1 else 'are'} present, not compared"
     if removed:
         compared += f", and {_count(len(removed), 'removed object')} absent"
     return PlanRead(tuple(out), compared)

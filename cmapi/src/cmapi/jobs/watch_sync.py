@@ -184,7 +184,9 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
                 raise _NotYet(why)
     except (ApplyRefused, PruneRefused) as exc:           # nothing written, or applied and nothing deleted
         return _refuse(repo, jobs, row, job, str(exc))
-    except (_NotYet, ClusterUnreachable, KubeError, GitUnavailable) as exc:
+    except (_NotYet, ClusterUnreachable, KubeError, BadResponse, GitUnavailable) as exc:
+        # BadResponse: an answer that is not JSON (a proxy's page, #419) is the cluster's answer for now, a wait as an
+        # error answer is; raised, it spent the job's five attempts in minutes, and the request was sync_failed.
         if waited > ctx.delivery.sync_timeout_seconds:
             if isinstance(exc, _Differs) and exc.found.only_removals:
                 return _await_prune(ctx, repo, jobs, row, job, exc)

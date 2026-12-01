@@ -8,6 +8,7 @@ adoption plugin (plugins/adoption) and the pipeline (Pipeline.plan_adoption) cal
     cleaned()        D3   the object minus what the API server sets
     skipped_keys()   D3a  which keys under a skip prefix may be left out of Git, from metadata.managedFields
     adopted_files()  D4, D8  the folder: the objects as they are, plus cmapi's system keys, one file for each object
+    held_owned_keys() D4, D6  the keys of cmapi or of an operator that an object already holds and the adoption does not write
     object_findings() D5, D17  the findings of the ResourceQuotas and LimitRanges, never a change
     stale()          D16  whether the live objects still are the ones the plan read
 
@@ -120,6 +121,9 @@ class AdoptionSettings:
     skip_prefixes: tuple[str, ...] = DEFAULT_SKIP_PREFIXES
     migration_manager: str = CLIENT_SIDE_APPLY_MANAGER
     label_tracking: bool = False        # the hub's Argo CD uses application.resourceTrackingMethod: label (D1 step 3)
+    # D3a: more field managers whose fields the deliverer takes over before it applies, as fnmatch globs. Flux's
+    # kustomize-controller takes over each manager whose name starts with "kubectl" (skip.takenOverManagers, docs/18).
+    taken_over: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any] | None, allowed_environments: Iterable[str]) -> "AdoptionSettings":
@@ -151,13 +155,19 @@ class AdoptionSettings:
         manager = skip.get("clientSideApplyManager", CLIENT_SIDE_APPLY_MANAGER)
         if not isinstance(manager, str) or not manager:
             problems.append("skip.clientSideApplyManager: the name of a field manager")
+        taken = skip.get("takenOverManagers", [])
+        if not isinstance(taken, list) or not all(isinstance(m, str) and m for m in taken):
+            problems.append("skip.takenOverManagers: a list of field manager names or globs, as [\"kubectl*\"]")
+            taken = []
+        problems += [f"skip: unknown key {k!r}: the keys are keyPrefixes, clientSideApplyManager and takenOverManagers"
+                     for k in skip if k not in ("keyPrefixes", "clientSideApplyManager", "takenOverManagers")]
         tracking = (raw.get("argocd") or {}).get("resourceTrackingMethod", "annotation")
         if tracking not in ("annotation", "label", "annotation+label"):
             problems.append("argocd.resourceTrackingMethod: annotation, label or annotation+label (Argo CD, Resource Tracking)")
         if problems:
             raise ValueError("; ".join(problems))
         # With annotation+label the label is informational only: Argo CD tracks by the annotation (Resource Tracking).
-        return cls(label, value, exclude, envs, clusters, tuple(prefixes), manager, tracking == "label")
+        return cls(label, value, exclude, envs, clusters, tuple(prefixes), manager, tracking == "label", tuple(taken))
 
     @staticmethod
     def _exclusions(block: Any, where: str, problems: list[str]) -> Exclusions:
@@ -301,7 +311,8 @@ class KeyDecision:
 
 def skipped_keys(obj: Mapping[str, Any], settings: AdoptionSettings) -> list[KeyDecision]:
     """D3a: each label and annotation under a skip prefix, and whether it stays in Git. It is left out only when its managers
-    are known, none is the client-side apply manager that Argo CD's migration takes over, and not only a delivery's
+    are known, none is the client-side apply manager that Argo CD's migration takes over or a manager that the site's
+    deliverer takes over (skip.takenOverManagers: Flux takes over every kubectl manager), and not only a delivery's
     server-side apply owns it: then leaving it out changes nothing on the cluster. Any other key stays as it is."""
     meta = obj.get("metadata") or {}
     owners = key_managers(obj)
@@ -319,6 +330,11 @@ def skipped_keys(obj: Mapping[str, Any], settings: AdoptionSettings) -> list[Key
                 out.append(KeyDecision(kind, key, True, managers, f"{settings.migration_manager} wrote it, and Argo CD's "
                                                                    "client-side apply migration would remove it if Git left "
                                                                    "it out"))
+            elif any(fnmatchcase(m, glob) for m in managers for glob in settings.taken_over):
+                taken = next(m for m in managers if any(fnmatchcase(m, glob) for glob in settings.taken_over))
+                out.append(KeyDecision(kind, key, True, managers, f"{taken} wrote it, and the deliverer takes that manager's "
+                                                                   "fields over (skip.takenOverManagers), so its apply "
+                                                                   "would remove it if Git left it out"))
             elif (managers and set(managers) <= DELIVERY_APPLY_MANAGERS
                   and any(o["operation"] == "Apply" for o in owners[kind, key])):
                 out.append(KeyDecision(kind, key, True, managers, "only a server-side apply that delivers cmapi's folder "
@@ -404,6 +420,22 @@ def snapshot_hash(files: Mapping[str, str], identity: Iterable[Mapping[str, str]
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+Stamp = tuple[dict[str, str], dict[str, str]]     # (labels, annotations)
+
+
+def stamps(owner: Owner) -> tuple[Stamp, Stamp]:
+    """D4: the labels and annotations that the adoption writes on the Namespace, and on each ResourceQuota and LimitRange."""
+    common = {"cmapi.net/cluster-id": owner.cluster_id, "cmapi.net/managed": "true", "cmapi.net/tier": owner.tier}
+    ns_labels = {**common, "cmapi.net/env": owner.environment, "cmapi.net/requested-by-user": owner.username}
+    ns_annotations = {"cmapi.net/instance": owner.instance, "cmapi.net/request-id": owner.request_id,
+                      SYNC_OPTIONS_ANNOTATION: NAMESPACE_SYNC_OPTIONS}
+    if owner.email:
+        ns_annotations["cmapi.net/requested-by"] = owner.email
+    obj_annotations = {"cmapi.net/instance": owner.instance, "cmapi.net/request-id": owner.request_id,
+                       SYNC_OPTIONS_ANNOTATION: OBJECT_SYNC_OPTIONS}
+    return (ns_labels, ns_annotations), (common, obj_annotations)
+
+
 def adopted_files(snap: Snapshot, owner: Owner, keys: MetadataKeys,
                   added: Mapping[str, Mapping[str, str]] | None = None) -> tuple[dict[str, str], list[dict[str, str]]]:
     """D4 and D8: the folder of the adoption, and each system value that it writes over a value the namespace held.
@@ -437,14 +469,7 @@ def adopted_files(snap: Snapshot, owner: Owner, keys: MetadataKeys,
         doc["metadata"] = {**{k: meta[k] for k in order if k in meta}, **{k: v for k, v in meta.items() if k not in order}}
         return doc
 
-    common = {"cmapi.net/cluster-id": owner.cluster_id, "cmapi.net/managed": "true", "cmapi.net/tier": owner.tier}
-    ns_labels = {**common, "cmapi.net/env": owner.environment, "cmapi.net/requested-by-user": owner.username}
-    ns_annotations = {"cmapi.net/instance": owner.instance, "cmapi.net/request-id": owner.request_id,
-                      SYNC_OPTIONS_ANNOTATION: NAMESPACE_SYNC_OPTIONS}
-    if owner.email:
-        ns_annotations["cmapi.net/requested-by"] = owner.email
-    obj_annotations = {"cmapi.net/instance": owner.instance, "cmapi.net/request-id": owner.request_id,
-                       SYNC_OPTIONS_ANNOTATION: OBJECT_SYNC_OPTIONS}
+    (ns_labels, ns_annotations), (common, obj_annotations) = stamps(owner)
 
     def dump(doc: Mapping[str, Any]) -> str:
         return kube_yaml.dump(doc, sort_keys=False, default_flow_style=False)
@@ -465,6 +490,41 @@ class AdoptionFinding:
     path: str
     message: str
     key: str | None = None
+
+
+def held_owned_keys(snap: Snapshot, owner: Owner, keys: MetadataKeys) -> list[AdoptionFinding]:
+    """D4 and D6: each label and annotation that only cmapi's renderer writes (system) or, on the Namespace, only an operator
+    may set (operatorOnly), which the object already holds and the adoption does not write (`stamps`).
+
+    D3 keeps it as it is, so it becomes Git's, and cmapi acts on it from then on: cmapi.net/expires-at starts the expiry
+    notices and the delete after grace (jobs/expire_check.py), cmapi.net/protected protects the namespace (#366), and
+    cmapi.net/beyond-tier names values as approved beyond the tier (tiers.rendered_overrides). No request could have set
+    one, so each is a finding that a person judges, never an informational one (INFORMATIONAL_FINDINGS).
+
+    Membership of the two lists, not `classify`: classify reports an operatorOnly key under a reserved prefix as reserved,
+    which decides who may write it, while protected.labels may still name it (#760's review). Load refuses a skip prefix
+    over either list (config.load_instance), so the snapshot holds every such key the namespace has."""
+    base = folder(owner.cluster_id, snap.namespace["metadata"]["name"])
+    namespace_stamp, object_stamp = stamps(owner)
+    out: list[AdoptionFinding] = []
+    for doc in (snap.namespace, *snap.quotas, *snap.limits):
+        kind, meta = doc["kind"], doc.get("metadata") or {}
+        written = namespace_stamp if kind == "Namespace" else object_stamp
+        path = base + ("namespace.yaml" if kind == "Namespace" else object_file(kind, meta["name"]))
+        for word, stanza, mine in (("label", "labels", written[0]), ("annotation", "annotations", written[1])):
+            for key, value in sorted((meta.get(stanza) or {}).items()):
+                if key in mine:
+                    continue                 # D4 writes it: a value that differs is system-key-replaced
+                if key in keys.system:
+                    out.append(AdoptionFinding("system-key-held", path,
+                                               f"{kind}/{meta['name']}: the {word} {key}={value} is one that only cmapi "
+                                               "writes, and the object already holds it: kept as it is, and cmapi reads it "
+                                               "from now on", key))
+                elif key in keys.operator_only and kind == "Namespace":
+                    out.append(AdoptionFinding("operator-only-key-held", path,
+                                               f"the {word} {key}={value} is one that only an operator may set, and the "
+                                               "namespace already holds it: kept as it is", key))
+    return out
 
 
 def actionable_count(codes: Iterable[str]) -> int:

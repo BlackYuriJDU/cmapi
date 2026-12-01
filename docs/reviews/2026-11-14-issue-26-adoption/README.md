@@ -149,6 +149,20 @@ So the plan reads `metadata.managedFields` (D2) and records the manager of each 
   So does a key that only `argocd-controller` or `cmapi-deliverer` owns through `Apply` (#750's review): the next apply of
   the folder by that manager would remove it ("If the field is not owned by any other field managers, it is either deleted
   from the live object or reset to its default value", Kubernetes, "Server-Side Apply").
+- **A deliverer that takes more managers over (the review of 2026-11-30).** The rule above is Argo CD's. Flux's
+  kustomize-controller takes over, before each apply, the fields of every manager whose name starts with `kubectl`, for
+  `Apply` and for `Update`: its list is `{Name: "kubectl", OperationType: Apply}`, `{Name: "kubectl", OperationType: Update}`,
+  `{Name: "before-first-apply", ...}` and its own name (fluxcd/kustomize-controller,
+  `internal/controller/kustomization_controller.go`, <https://raw.githubusercontent.com/fluxcd/kustomize-controller/main/internal/controller/kustomization_controller.go>,
+  at `9ed68b79`, fetched 2026-11-30), and a name matches by prefix: "When true, requires an exact match. When false, it uses
+  prefix matching" (fluxcd/pkg, `ssa/patch.go`, `matchFieldManager`: `strings.HasPrefix(entry.Manager, manager.Name)`, at
+  `3a999db0`, fetched 2026-11-30). Flux's FAQ says the effect: "If you use kubectl to edit an object managed by Flux, all
+  changes will be undone when kustomize-controller reconciles a Flux Kustomization containing that object"
+  (<https://fluxcd.io/flux/faq/>, fetched 2026-11-30). So under `delivery.mode: gitops` with Flux, a key that `kubectl label`
+  or `kubectl create` wrote does not "stay on the cluster" when Git leaves it out: a `pod-security.kubernetes.io/enforce`
+  label set with `oc label` would go on the first sync. `adoption.yaml`'s `skip.takenOverManagers` names those managers
+  (shell globs), and a key under a skip prefix that one of them wrote stays in Git with `skipped-key-kept`, as a
+  client-side apply's key does. The default is empty, which is Argo CD's rule, so run 46's namespace still needs one approval.
 - cmapi's Applications set the migration as the measurement on kind decides (§5): on, with the rule above, or off, with
   the old manager co-owning each key it wrote. Either way, the plan says for each key whether a later removal from Git
   removes it from the cluster ("removed from Git; stays on the cluster" when another manager still owns it).
@@ -201,6 +215,7 @@ Namespace's keys against the instance's `metadata-keys.yaml` (#215) and reports,
 | `empty-value`: a declared key with an empty value | none on the sample |
 | `unknown-key`: a key that no stanza declares and `allowOther` does not admit | none with the company configuration; each `company.net/` key with the shipped one |
 | `adoption-label` | `company.net/provisioner: cluster-configs` (recognised, kept: D7) |
+| `system-key-held`, `operator-only-key-held` | a key that only cmapi writes (`cmapi.net/expires-at`, `cmapi.net/beyond-tier`) or only an operator sets (`cmapi.net/protected`), which the object already holds and D4 does not write (kept: D3) |
 | `skipped-key`, `skipped-key-kept` | D3a |
 | `policy-ratcheted` | each failure of a rendered policy that D6a holds, with the policy's name |
 
@@ -763,6 +778,7 @@ the adoption does by design (`INFORMATIONAL_FINDINGS`, `core/adoption.py`):
 | `skipped-key-kept` | Yes | D3a: Git keeps a key that the configuration says to skip, because a client-side apply wrote it, or only a delivery's server-side apply owns it |
 | `sync-options-replaced`, `system-key-replaced` | Yes | D4: cmapi writes over a value that the live object has |
 | `instance-label` | Yes | D1: another tool may own the namespace |
+| `system-key-held`, `operator-only-key-held` | Yes | D3 keeps a key that no request could have set, and cmapi then acts on it: `cmapi.net/expires-at` starts the expiry notices and the delete after grace, `cmapi.net/protected` protects without `namespaces:protect`, `cmapi.net/beyond-tier` reads as an approved value (the review of 2026-11-30) |
 | `policy-ratcheted`, and each finding of the validator | Yes | D6a: a rendered policy fails on a value the namespace holds |
 
 A code that is not named in `INFORMATIONAL_FINDINGS` counts, so a finding that a later release adds raises the approval
@@ -856,3 +872,21 @@ The cluster-configs companion is PR #31.
 **Backlog, to #736:**
 - **B-1:** the opt-in ignore also skips an annotation of the same name;
 - **B-2:** a requester may send a custom selector label under an allowed prefix.
+
+## The third review of #750 (Fable 5.2, 2026-11-30)
+
+A third, independent read of the merged code, after reviewer 1 and reviewer 2. Its report, patch and tests are in
+`workbench/cmapi/fable-1130-outputs/` (issue #757). Each finding has a test that fails on `main` at `bf06c1af` and passes with the
+fix (`cmapi/tests/service/test_adoption_review_1130.py`, on PostgreSQL).
+
+| Finding | Severity | Fix |
+|---|---|---|
+| A system or operator-only key that the namespace or a quota already holds, and that D4 does not write, was kept in Git with no finding: one approval for a namespace that arrives with an expiry date, a protection label or an approval mark | Medium | `held_owned_keys` (`core/adoption.py`): `system-key-held` and `operator-only-key-held`, both counted |
+| Under Flux, a key under a skip prefix that a `kubectl` manager wrote was left out of Git as "stays on the cluster", and Flux removes it | Medium | `skip.takenOverManagers` (D3a above, docs/18). The default keeps Argo CD's rule |
+
+The opt-in exemption of the rendered policies (#746 (a), M1 of #750's review) was read again and holds: the two label policies
+(`prefix`, `max`) allow the configured key with the configured value only, the annotation policies do not name it, and both
+callers of `render_bundle` pass `adoption.yaml`'s selector.
+
+The review's F7, that a provisioner's label with a value `adoptionLabels` does not list should count, was left out by the
+coordinator (#757): D7 reads such a label as a mark only, adoption stays easy by default, and the change is the owner's call.

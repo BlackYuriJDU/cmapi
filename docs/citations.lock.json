@@ -519,7 +519,7 @@
  "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|707-707": [
   "        self.cfg.roles.require(who, ADOPT_PERMISSION, env)"
  ],
- "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|862-862": [
+ "docs/14-authorization.md|cmapi/src/cmapi/core/pipeline.py|865-865": [
   "            requirement=requirement_to_json(req), requester=plan.requester.record(), requester_sub=plan.requester.sub,"
  ],
  "docs/14-authorization.md|cmapi/src/cmapi/core/problem_docs.py|104-104": [
@@ -1418,7 +1418,7 @@
   "    out[\"coverage\"] = f\"count_over_time(({RUNNING.format(sel=sel)})[{WINDOW}:5m])\"",
   "    return out"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/adoption.py|42-42": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/adoption.py|43-43": [
   "UNADOPTED_KINDS = (\"ServiceAccount\", \"RoleBinding\")"
  ],
  "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|125-127": [

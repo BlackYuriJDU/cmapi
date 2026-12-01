@@ -141,6 +141,16 @@ def load_instance(config_dir: str | Path, metadata_keys: str | Path) -> Instance
     adoption = AdoptionSettings()
     if (d / "adoption.yaml").exists():
         adoption = build("adoption.yaml", lambda r: AdoptionSettings.parse(r, allowed)) or AdoptionSettings()
+    if metadata:
+        # D3a can leave a skipped key out of Git and on the cluster, where the adoption's findings (held_owned_keys) and
+        # D4's replacement check do not see it, and the read after the sync does not compare it. A key that only cmapi or an
+        # operator may set must reach Git as it is, so no skip prefix may cover one (#760's review).
+        owned = (*metadata.system, *metadata.operator_only)
+        for prefix in adoption.skip_prefixes:
+            covered = sorted(k for k in owned if k.startswith(prefix))
+            if covered:
+                problems.append(f"adoption.yaml: skip.keyPrefixes {prefix!r} covers {covered}, keys that only cmapi or an "
+                                "operator may set")
 
     if approvals and tiers:
         known = {r.name for e in tiers.environments() for r in tiers.offered(e)}

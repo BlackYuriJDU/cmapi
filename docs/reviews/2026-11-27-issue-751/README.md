@@ -66,6 +66,8 @@ It replaces `confirmed_by_read`'s check of the Namespace and its quota hard valu
 | Every LimitRange of the plan | It exists. `spec.limits` item by item: the same `type`, and `max`, `min`, `default`, `defaultRequest` and `maxLimitRequestRatio` equal in both directions, by value, after the plan's Container items get the API server's three defaults (section 1) | Labels and annotations |
 | Every ServiceAccount and RoleBinding of the plan (added in review, below) | It exists. A RoleBinding's `roleRef` and `subjects`, the subjects in any order | Labels and annotations |
 | Each object the plan removes | Absent. An object is removed when the previous folder holds its kind, namespace and name and the plan does not: a file rename that keeps the object is not a removal | |
+| A planned object of any other kind (the review of 2026-11-30) | It exists. A revert restores whatever Git held, so a plan can hold a kind that the renderer does not write. One that the reader cannot read is a difference, as its removal is (B5) | Everything else of it |
+| A namespaced object, planned or removed, that names another namespace (the same review) | A difference: it is not this request's object, wherever the deliverer put it | |
 
 - The read goes to the watch cache first, then to the reader directly, as before. A removed object counts as absent only
   when the cache does not hold it and a direct read finds nothing. A read that fails is never absence.
@@ -254,3 +256,19 @@ Two false `synced` reproduce on head:
 - `tests/core`: 996 passed;
 - render and CRC scripts: 0 failed;
 - a fresh export with `patch -p1 -F0`: 17 core and 32 service tests passed.
+
+## The third review (Fable 5.2, 2026-11-30)
+
+A third, independent read of the merged code. Its report, patch and tests are in
+`workbench/cmapi/fable-1130-outputs/` (issue #757). No new false `synced` was found in what the renderer writes: the five kinds,
+the quantities, the LimitRange defaults, the skip rules under the shipped configuration and the lock were each read again
+and hold. Four findings, each with a test that fails on `main` at `bf06c1af` and passes with the fix:
+
+| Finding | Severity | Fix |
+|---|---|---|
+| `apply` mode: a `:retry` of an apply that had not finished kept the clock of the first `apply_started`. The route sends `payload.since`, and `jobs/apply.py` did not read it, so a retry made after `syncTimeout` had one read and was "refused" when that read was not yet the plan | Medium | `_wait` takes the later of the two (`test_delivery_review_1130.py`) |
+| The read skipped a planned object of a kind outside the five, so a revert that restores such an object was `synced` without a read of it, while its removal was a difference (B5) | Low | Every planned object is read: present, or a difference (`test_read_plan_review_1130.py`) |
+| The read looked for a namespaced object in the namespace its file names. A kept ResourceQuota that names another namespace was confirmed there, and the request's namespace was `synced` with "1 ResourceQuota" that it does not have | Low | A difference on `metadata.namespace`, planned or removed (the same file). It agrees with #754's prune in `apply` mode, which refuses a removal that names another namespace (`PruneRefused`): a request reads and deletes in its own namespace only |
+| `argocd` mode: an answer that is not JSON (`BadResponse`, #419) on the read of the Application raised, spent the job's five attempts (200 s of backoff: 5, 15, 45 and 135 s) and ended `sync_failed`, where an unreachable cluster waits for `syncTimeout` | Low | `watch_sync` waits on it (`test_delivery_review_1130.py`) |
+
+The adoption side of `gitops` with Flux is in the adoption design's D3a (`skip.takenOverManagers`).
