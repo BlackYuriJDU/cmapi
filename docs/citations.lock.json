@@ -1421,12 +1421,12 @@
  "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/adoption.py|42-42": [
   "UNADOPTED_KINDS = (\"ServiceAccount\", \"RoleBinding\")"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|124-126": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|125-127": [
   "        self._monitoring: httpx.Client | None = None    # made on the first monitoring_get (#310)",
   "        self._monitoring_lock = threading.Lock()        # a plan's queries run in parallel: one client, made once",
   "        self._closed = False"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|139-144": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|140-145": [
   "    def close(self) -> None:",
   "        self._client.close()",
   "        with self._monitoring_lock:",
@@ -1434,26 +1434,26 @@
   "            if self._monitoring is not None:",
   "                self._monitoring.close()"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|150-153": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|151-154": [
   "        server's tls-server-name, when the import names one, is left out of the trust. The cluster's trust mode holds",
   "        for its Route as for its API (docs/02, \"TLS: one mode per cluster\"): on OpenShift the reader's caData, its",
   "        ServiceAccount's ca.crt, holds the default ingress CA that signs the Route",
   "        (cluster-kube-controller-manager-operator, manageServiceAccountCABundle: \"include the ca bundle needed to"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|159-161": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|160-162": [
   "            require_https(url, \"The Thanos Querier URL\")",
   "        except ValueError as exc:",
   "            raise ClusterUnreachable(f\"{self.cluster_id}: {exc}\") from None"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|166-168": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|167-169": [
   "                verify = self._verify",
   "                if isinstance(self._trust, Trust) and self._trust.server_name and verify is not False:",
   "                    verify = replace(self._trust, server_name=None).verify()"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|169-169": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|170-170": [
   "                self._monitoring = httpx.Client(verify=verify, headers={\"Authorization\": self._client.headers[\"Authorization\"]})"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|175-180": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|176-181": [
   "                for chunk in r.iter_bytes():",
   "                    body += chunk",
   "                    if len(body) > MONITORING_MAX_BYTES:",
@@ -1461,17 +1461,17 @@
   "                    if time.monotonic() > deadline:",
   "                        raise ClusterUnreachable(f\"{self.cluster_id}: the Thanos answer took over {timeout:g} seconds\")"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|184-186": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|185-187": [
   "        except (httpx.HTTPError, httpx.InvalidURL) as exc:",
   "            CLUSTER_CALLS.labels(self.cluster_id, \"error\").inc()",
   "            raise ClusterUnreachable(self.redact(f\"{self.cluster_id}: {type(exc).__name__}: {exc}\")) from exc"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|191-193": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|192-194": [
   "    def redact(self, text: str) -> str:",
   "        \"\"\"`text` without this client's token in any form; the whole text, before anything cuts it (#420).\"\"\"",
   "        return redact(text, self._forms)"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|252-259": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|253-260": [
   "    def request_reader_token(self, duration: int) -> tuple[str, str]:",
   "        path = \"/api/v1/namespaces/cmapi-system/serviceaccounts/cmapi-reader/token\"",
   "        r = self._request(\"POST\", path, sensitive=True, json={\"apiVersion\": \"authentication.k8s.io/v1\", \"kind\": \"TokenRequest\",",
@@ -1481,12 +1481,12 @@
   "        body = self._object(r, path, sensitive=True)",
   "        return self._text(body, r, path, \"status\", \"token\"), self._text(body, r, path, \"status\", \"expirationTimestamp\")"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|261-263": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|262-264": [
   "    def whoami(self) -> str:",
   "        \"\"\"OpenShift's users/~ names the identity; on plain Kubernetes a SelfSubjectReview does.\"\"\"",
   "        path = \"/apis/user.openshift.io/v1/users/~\""
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|273-283": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|274-284": [
   "    def access_review(self, namespace: str, user: str, groups: list[str], attributes: Mapping[str, str]) -> bool | None:",
   "        \"\"\"Whether `user` with exactly `groups` may do `attributes` in `namespace`, by a LocalSubjectAccessReview (#724).",
   "",
@@ -1499,7 +1499,7 @@
   "        is unknown, not missing; a yes stands. A refusal is KubeError, an answer without a boolean `status.allowed`",
   "        BadResponse.\"\"\""
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|273-297": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|274-298": [
   "    def access_review(self, namespace: str, user: str, groups: list[str], attributes: Mapping[str, str]) -> bool | None:",
   "        \"\"\"Whether `user` with exactly `groups` may do `attributes` in `namespace`, by a LocalSubjectAccessReview (#724).",
   "",
@@ -1526,7 +1526,7 @@
   "            return None",
   "        return allowed"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|299-305": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/clients/kube.py|300-306": [
   "    def served(self, group_version: str) -> bool:",
   "        \"\"\"Whether the API server serves a group version, from discovery (GET /apis/<group>/<version>).",
   "",
@@ -1695,7 +1695,7 @@
   "                self._check_import(st, items)",
   "            return st.view()"
  ],
- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/sync.py|144-144": [
+ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/sync.py|184-184": [
   "        app = self.client.get(f\"/apis/argoproj.io/v1alpha1/namespaces/{self.namespace}/applications/{self.application}\")"
  ],
  "docs/21-usage-from-thanos.md|cmapi/src/cmapi/jobs/watch_sync.py|165-165": [

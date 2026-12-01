@@ -1,0 +1,128 @@
+"""#756: apply mode writes in the request's own namespace only.
+
+The renderer keeps each ResourceQuota and LimitRange that is not cmapi's own as Git holds it (core/render/manifests.py,
+D9), so the plan can hold a document that a person wrote. KubeClient.apply takes the namespace of a write from the
+document, and the deliverer may write in every managed namespace: a kept LimitRange that names another team's namespace
+was server-side applied there. Now every document is checked before the first write (core/sync.py scoped_documents), and
+each is written in the request's namespace. A kept document that names no namespace is the request's, as the read takes it
+and as `kubectl apply -n` does. Both apply paths are run on PostgreSQL: the PR path (jobs/apply.py) and the merged path
+(jobs/watch_sync.py).
+
+Reviewer 2's tests of PR #755 (docs/reviews/2026-11-30-issue-754/reviewer-2-fable.md, B8), with the no-namespace case
+changed by the coordinator's ruling: written into the request's namespace, not refused.
+
+    cd cmapi && PYTHONPATH=src:tests/service python -m pytest tests/service/test_apply_write_scope_756.py -q -W ignore
+"""
+from __future__ import annotations
+
+from unittest.mock import Mock
+
+import pytest
+import yaml
+
+from cmapi.core.clients.kube import KubeClient
+from cmapi.core.sync import ApplyDelivery
+from test_flow import NS, OLA, auth, run_jobs
+from test_review_d_delivery import run_until_merged, status
+
+FOLDER = "clusters/CRC/namespaces/payments-dev/"
+OTHER_TEAM = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other-team", "labels": {"cmapi.net/managed": "true"}}}
+
+
+def limits(name, namespace=None):
+    return {"apiVersion": "v1", "kind": "LimitRange", "metadata": {"name": name, **({"namespace": namespace} if namespace else {})},
+            "spec": {"limits": [{"type": "Container", "max": {"cpu": "64"}}]}}
+
+
+def change_with_a_kept_limit_range(world, path, kept):
+    """payments-dev synced; a LimitRange added by hand to its folder on main, which the renderer keeps (D9); then a change of
+    the tier, delivered through the PR path or the merged path. The change's request view."""
+    client, ctx, git, kube, validator, keys = world
+    h = auth(keys, "ola", **OLA)
+    created = client.post("/api/v1/clusters/CRC/namespaces", json=NS, headers=h).json()["requestId"]
+    run_jobs(ctx)
+    assert status(client, keys, created)["status"] == "synced"
+
+    git.tamper("main", FOLDER + f"limitrange-{kept['metadata']['name']}.yaml", yaml.safe_dump(kept, sort_keys=False))
+    etag = client.get("/api/v1/clusters/CRC/namespaces/payments-dev", headers=h).json()["etag"]
+    r = client.patch("/api/v1/clusters/CRC/namespaces/payments-dev", json={"tier": "medium"},
+                     headers={**auth(keys, "ola", **OLA), "If-Match": etag})
+    assert r.status_code == 202 and r.json()["status"] == "approved", r.text
+    if path == "merged":
+        assert run_until_merged(ctx) == "watch_sync"
+    return r.json()["requestId"]
+
+
+@pytest.mark.parametrize(("path", "ends"), [("pr", "failed"), ("merged", "sync_failed")])
+def test_a_kept_object_that_names_another_namespace_is_never_written_there(world, path, ends):
+    client, ctx, git, kube, validator, keys = world
+    kube.apply(OTHER_TEAM)
+    rid = change_with_a_kept_limit_range(world, path, limits("their-limits", "other-team"))
+    before = len(kube.applied)
+    run_jobs(ctx)
+
+    assert kube._k("LimitRange", "other-team", "their-limits") not in kube.objects, "a write in another team's namespace"
+    assert kube.applied[before:] == [], "refused whole, before the first write"
+    v = status(client, keys, rid)
+    # The PR path refuses before apply_started, so its PR ends with nothing applied; after the merge the request is sync_failed.
+    assert v["status"] == ends, [(e["event"], e["note"]) for e in v["events"]][-3:]
+    assert any("nothing applied: LimitRange/their-limits names namespace other-team, not the request's payments-dev"
+               in (e["note"] or "") for e in v["events"]), [(e["event"], e["note"]) for e in v["events"]][-3:]
+    if path == "pr":
+        assert not any(e["event"] == "apply_started" for e in v["events"]), "refused before the apply started"
+
+
+@pytest.mark.parametrize("path", ["pr", "merged"])
+def test_a_kept_object_that_names_no_namespace_is_written_in_the_request_namespace(world, path):
+    client, ctx, git, kube, validator, keys = world
+    rid = change_with_a_kept_limit_range(world, path, limits("team-limits"))
+    run_jobs(ctx)
+
+    live = kube.objects.get(kube._k("LimitRange", "payments-dev", "team-limits"))
+    assert live is not None, f"not written in payments-dev; applied {kube.applied}"
+    assert live["metadata"]["namespace"] == "payments-dev", "the body names the namespace of the URL"
+    v = status(client, keys, rid)
+    assert v["status"] == "synced", [(e["event"], e["note"]) for e in v["events"]][-3:]
+
+
+def test_a_document_that_names_no_namespace_is_written_with_the_request_namespace():
+    client = Mock()
+    files = {"namespace.yaml": yaml.safe_dump({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "payments-dev"}}),
+             "limits.yaml": yaml.safe_dump_all([limits("ours", "payments-dev"), limits("nowhere")])}
+    assert ApplyDelivery(client).apply_folder(files, "payments-dev") == 3
+    written = [c.args[0] for c in client.apply.call_args_list]
+    assert [(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]) for d in written] == [
+        ("Namespace", None, "payments-dev"), ("LimitRange", "payments-dev", "ours"), ("LimitRange", "payments-dev", "nowhere")]
+
+
+@pytest.mark.parametrize(("candidate", "reason"), [
+    (limits("theirs", "other-team"), "names namespace other-team"),
+    ({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other-team"}}, "Namespace/other-team is not the request's"),
+    ({**limits("worker-1"), "kind": "Node"}, "Node is not a namespaced kind"),
+    ({**limits("settings"), "kind": "ConfigMap"}, "cmapi has no API path for ConfigMap"),
+    (limits("..", "payments-dev"), "not one URL path segment"),
+    (limits("a/b", "payments-dev"), "not one URL path segment"),
+])
+def test_an_unsafe_document_refuses_the_whole_apply_before_the_first_write(candidate, reason):
+    client = Mock()
+    files = {"namespace.yaml": yaml.safe_dump({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "payments-dev"}}),
+             "limits.yaml": yaml.safe_dump_all([limits("ours", "payments-dev"), candidate])}
+    with pytest.raises(ValueError, match=reason):
+        ApplyDelivery(client).apply_folder(files, "payments-dev")
+    client.apply.assert_not_called()
+
+
+def test_a_removal_of_a_kind_with_no_api_path_is_refused_by_name():
+    """A file the renderer drops can hold any kind; RESOURCES[kind] raised KeyError, a job failure retried to its limit."""
+    client = Mock()
+    previous = {"settings.yaml": yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "settings"}})}
+    with pytest.raises(ValueError, match="nothing pruned: ConfigMap/settings: cmapi has no API path for ConfigMap"):
+        ApplyDelivery(client).prune_objects("payments-dev", {}, previous)
+    client.delete.assert_not_called()
+
+
+def test_an_apply_sends_the_whole_name_as_one_path_segment():
+    client = Mock()
+    client._request.return_value.status_code = 200
+    KubeClient.apply(client, limits("review#1", "payments-dev"))
+    assert client._request.call_args.args == ("PATCH", "/api/v1/namespaces/payments-dev/limitranges/review%231")
