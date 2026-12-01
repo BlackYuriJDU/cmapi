@@ -2529,6 +2529,16 @@ scale (`SetDefaults_ResourceList`). The reader may list ServiceAccounts and Role
 them in the namespace. In gitops mode, `awaiting_prune` reads Git main as `watch_sync` does, and a difference that is not a
 removal ends it at `syncTimeout` in `sync_failed` (review of PR #752).
 
+**Every object is read live** (#753 B4; the owner, 2026-12-01: "always read live"). The read gets each object from the API
+server through the cluster's reader (`_live`, `jobs/watch_sync.py`), in every mode, and never consults the watch cache. A
+watch that has missed an event keeps serving the old object until its next relist, 30 minutes away, so a cache hit could
+confirm a cluster that no longer matched the plan, and could keep a removed object present after it was gone. The reader's
+get, and its list of ServiceAccounts and RoleBindings, carry no `resourceVersion`, which the API server answers as "Most
+Recent": "The returned data must be consistent" (Kubernetes, [API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list),
+"Semantics for get and list", fetched 2026-12-01). `resourceVersion="0"` would be "Any", "Always served from _watch cache_",
+so the read never sets it. The watch cache stays for everything else that reads it: the drift view, the lists and capacity.
+Each poll costs one call per planned or removed object: a get, or for a ServiceAccount or RoleBinding a list of the namespace.
+
 **The deliverer's status, as signal** (`delivery.signal`, gitops only): `argocd` reads the Application of
 `delivery.argocd`; `flux` reads the Kustomization of `delivery.flux` (`kustomize.toolkit.fluxcd.io/v1`: its `Ready`
 condition, `lastAppliedRevision` and `lastAttemptedRevision`). The phrase joins each `sync_wait` note and the
@@ -2555,7 +2565,8 @@ watch_sync, every pollInterval:
   main's folder is not the plan --> sync_failed at once ("Git main's folder differs")
   argocd mode only: Argo CD Synced at a revision with the merge, first (unchanged)
   read_plan: Namespace keys, quota hard values by value, LimitRange limits after the server's defaults,
-             each removed object absent; never liveOnlyKeys or adoption.yaml's skip prefixes
+             each removed object absent; never liveOnlyKeys or adoption.yaml's skip prefixes;
+             every object read live from the API server, never from the watch cache (#753)
     matches --> synced
     differs at syncTimeout --> sync_failed, each difference named (event sync_differences)
     only unpruned removals at syncTimeout --> awaiting_prune, an operator's notice --> prune job reads --> synced

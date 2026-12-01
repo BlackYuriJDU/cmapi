@@ -1,8 +1,8 @@
 """The read that ends a request, in every delivery mode: the live cluster against the full approved plan (#751).
 
 Pure: no client and no logging, so tests/core runs it with the reference venv. The jobs give it a Getter on the cluster's
-watch cache and reader (jobs/watch_sync.py `_live`). The design and its primary sources:
-docs/reviews/2026-11-27-issue-751/README.md, D2.
+reader (jobs/watch_sync.py `_live`), which reads every object live from the API server and never from the watch cache (#753
+B4; the owner, 2026-12-01). The design and its primary sources: docs/reviews/2026-11-27-issue-751/README.md, D2.
 """
 from __future__ import annotations
 
