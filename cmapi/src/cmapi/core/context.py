@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-import yaml
 
 from cmapi.capacity.usage import NoUsage, UsageSource, usage_source, usage_source_name
 from cmapi.capacity.verdicts import AnalysisSettings
@@ -19,6 +18,7 @@ from cmapi.core.clients.kube import KubeClient
 from cmapi.core.clients.nodes import NodeCache
 from cmapi.core.clients.policyreports import ReportCache
 from cmapi.core.config import InstanceConfig, load_instance
+from cmapi.core.configfile import read_config
 from cmapi.core.db import Database
 from cmapi.core.db.repo import DbKeyStore, SwitchRepo
 from cmapi.core.git import HostGitProvider, make_provider
@@ -92,7 +92,8 @@ class AppContext:
 
 
 def _yaml(path: Path) -> dict[str, Any]:
-    return (yaml.safe_load(path.read_text()) if path.exists() else None) or {}
+    """An optional config file: {} when it is absent or empty. A key written twice stops the start (core/configfile.py, #781)."""
+    return (read_config(path) if path.exists() else None) or {}
 
 
 def _http_for_directory(verify: str | bool):

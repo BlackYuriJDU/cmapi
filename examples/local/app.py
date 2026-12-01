@@ -37,6 +37,7 @@ from fastapi.staticfiles import StaticFiles
 from adapters import KubeCluster, LocalGit, LocalValidator, SimulatedCapacity
 from cmapi.core.approvals import ApprovalLedger
 from cmapi.core.config import load_instance
+from cmapi.core.configfile import read_config
 from cmapi.core.errors import Problem
 from cmapi.core.identity.checks import resolve_requester
 from cmapi.core.identity.claims import Identity
@@ -51,7 +52,7 @@ from cmapi.plugins.expiration.rules import ExpiryInfo
 
 HERE = Path(__file__).resolve().parent
 CFG = load_instance(HERE / "config", HERE / "config/metadata-keys.yaml")
-CLUSTERS = yaml.safe_load((HERE / "config/clusters.yaml").read_text())["clusters"]
+CLUSTERS = read_config(HERE / "config/clusters.yaml")["clusters"]
 ISSUER = CFG.raw_instance["instance"]["auth"]["issuer"]
 AUDIENCE = CFG.raw_instance["instance"]["auth"]["audience"]
 JWKS = jwt.PyJWKClient(f"{ISSUER}/protocol/openid-connect/certs", cache_keys=True, lifespan=600)

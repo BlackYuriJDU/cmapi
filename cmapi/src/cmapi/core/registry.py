@@ -35,7 +35,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlparse
 
 import httpx
@@ -48,7 +48,7 @@ from cmapi.core.clients.policyreports import ReportCache
 from cmapi.core.clients.redact import order_forms, redact, secret_forms
 from cmapi.core.clients.trust import Trust, file_context, require_https, trusted_context, valid_server_name
 from cmapi.core.cluster_tokens import READER_IDENTITY, ReaderGrant, TokenPolicy
-from cmapi.core.config import ConfigError
+from cmapi.core.configfile import ConfigError, document, read_text
 from cmapi.core.errors import Problem
 from cmapi.core.observability import CLUSTER_STATUS, CLUSTER_TLS_INSECURE, cluster_http_call, log, set_token_expiry
 from cmapi.core.sync import MODES as DELIVERY_MODES
@@ -318,50 +318,11 @@ def _entries(raw: Any) -> tuple[list[tuple[Any, Any]], list[str]]:
     return out, problems
 
 
-def _twice_written_keys(node: yaml.Node | None, done: set[int]) -> Iterator[str]:
-    """Each key that a mapping of the file writes twice, with its line (#264's review). YAML 1.2.2, 3.2.1.1, says of a
-    mapping that "each of the keys is unique" (https://yaml.org/spec/1.2.2/#3211-nodes), and PyYAML 6.0.2 does not check:
-    its `construct_mapping` runs `mapping[key] = value` for each pair, so the last one stays and nothing is said
-    (https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145, both read 2026-12-01). A cluster written
-    twice, with `writes: false` only the first time, loaded as a writable cluster.
-
-    This reads the nodes that `yaml.compose` returns, where each mapping still holds the pairs as the file writes them. A
-    key that a merge (`<<: *base`) brings and the entry writes again is therefore not a duplicate, and still overrides."""
-    if node is None or id(node) in done:       # an alias (`*base`) is the node of its anchor: read once
-        return
-    done.add(id(node))
-    if isinstance(node, yaml.MappingNode):
-        seen: set[tuple[str, str]] = set()
-        for key, value in node.value:
-            if isinstance(key, yaml.ScalarNode):
-                if (key.tag, key.value) in seen:
-                    yield f"line {key.start_mark.line + 1}: the key {key.value!r} is written twice in one mapping"
-                seen.add((key.tag, key.value))
-            yield from _twice_written_keys(value, done)
-    elif isinstance(node, yaml.SequenceNode):
-        for item in node.value:
-            yield from _twice_written_keys(item, done)
-
-
-def _document(path: Path) -> tuple[Any, list[str]]:
-    """The content of clusters.yaml and the keys that it writes twice. A file that is not YAML is a ConfigError that names
-    the file and the line, as every other problem of the file is, instead of PyYAML's own error."""
-    text = path.read_text()
-    try:
-        twice = list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set()))
-        return yaml.safe_load(text), twice
-    except (yaml.YAMLError, ValueError) as exc:    # ValueError: a value that reads as a date and is none, 2026-13-45
-        mark = getattr(exc, "problem_mark", None)
-        where = f"line {mark.line + 1}: " if mark else ""
-        why = getattr(exc, "problem", None) or exc
-        raise ConfigError([f"clusters.yaml: {where}not YAML that can be read: {why}"]) from exc
-
-
 def load_policies(path: Path, allowed_environments: set[str],
                   token_defaults: TokenPolicy = TokenPolicy()) -> dict[str, ClusterPolicy]:
     """The clusters.yaml entries, each checked. A problem anywhere stops the start (ConfigError) with every problem of the
     file's shape named, and the first problem of each entry that has one."""
-    raw, twice = _document(path)
+    raw, twice = document(read_text(path, "clusters.yaml"), "clusters.yaml")     # every config file's reader (#781)
     items, problems = _entries(raw)
     problems = twice + problems
     out: dict[str, ClusterPolicy] = {}
