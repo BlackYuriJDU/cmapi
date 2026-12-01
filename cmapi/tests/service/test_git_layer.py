@@ -656,9 +656,11 @@ def test_7_3_host_ci_off_reads_nothing_and_on_reads_the_actions_jobs_never_statu
         seen.append(request.url.path)
         if request.url.path.endswith("/pulls/7"):
             return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": sha, "ref": "cmapi/CRC/r1"}})
-        if request.url.path.endswith("/actions/runs"):
+        if request.url.path.endswith("/actions/workflows/ci.yml/runs"):
             assert request.url.params["head_sha"] == sha
-            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [{"id": 5, "head_sha": sha}]})
+            run = {"id": 5, "head_sha": sha, "event": "pull_request", "head_branch": "cmapi/CRC/r1",
+                   "head_repository": {"full_name": "o/r"}, "pull_requests": []}
+            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [run]})
         if request.url.path.endswith("/actions/runs/5/jobs"):
             return httpx.Response(200, json={"total_count": 1, "jobs": [{"name": "ci/kyverno", "status": "completed",
                                                                         "conclusion": "success"}]})
@@ -694,7 +696,7 @@ def test_7_3_with_githubs_defaults_the_worker_posts_only_cmapi_check_and_waits_f
     assert drive(w.ctx)[:3] == ["pr_checks", "apply", "merge"]
     assert w.view(rid)["status"] == "synced" and len(w.host.merges) == 1
     assert w.host.statuses == {head: {"cmapi/check": "success"}}, "the worker posts cmapi/check alone"
-    assert ("GET", "/repos/cmapi/cluster-configs-test/actions/runs") in w.host.requests
+    assert ("GET", "/repos/cmapi/cluster-configs-test/actions/workflows/ci.yml/runs") in w.host.requests
 
 
 @pytest.mark.parametrize("config", ["default", "hostChecks-true"])
@@ -1080,3 +1082,14 @@ def test_contains_says_no_for_a_revision_this_repository_does_not_hold(tmp_path)
     assert ws.contains(second, first) and not ws.contains(first, second)
     assert ws.contains("1.2.3", first) is False and ws.contains("f" * 40, first) is False
     ws.dispose()
+
+
+def test_stubgithub_pages_jobs_over_the_http_boundary(tmp_path):
+    host = StubGitHub(tmp_path)
+    host.runs.append({"id": 123, "jobs": [{"name": "first"}, {"name": "second"}]})
+    with httpx.Client(base_url=API, transport=httpx.MockTransport(host)) as client:
+        response = client.get(host.repo + "/actions/runs/123/jobs", params={"filter": "latest", "per_page": 1})
+        assert response.json() == {"total_count": 2, "jobs": [{"name": "first"}]}
+        last = client.get(response.links["next"]["url"])
+        assert last.json() == {"total_count": 2, "jobs": [{"name": "second"}]}
+        assert "next" not in last.links

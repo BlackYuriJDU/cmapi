@@ -17,6 +17,13 @@ SHA = "c" * 40
 API = "https://github.test"
 PR = PrRef(7, "https://github.test/o/r/pull/7", "cmapi/CRC/r1", SHA)
 RUNS = "/repos/o/r/actions/runs"
+RUN_LOOKUP = "/repos/o/r/actions/workflows/ci.yml/runs"
+
+
+def run_of(run_id=1, **fields):
+    """One pull_request run of this PR as GitHub lists it. pull_requests is empty, as measured on cmapi-cluster-configs."""
+    return {"id": run_id, "run_attempt": 1, "head_sha": SHA, "event": "pull_request", "head_branch": PR.branch,
+            "head_repository": {"full_name": "o/r"}, "pull_requests": [], **fields}
 
 
 def job(name, conclusion="success", status="completed"):
@@ -44,16 +51,18 @@ def provider(runs=None, *, seen=None, pr=None, on_runs=None, on_jobs=None, **kw)
         assert "/status" not in path, "a commit status is never read as CI: the bot's token can post one (#60)"
         if path == "/repos/o/r/pulls/7":
             return httpx.Response(200, json=pr or {"state": "open", "merged": False, "head": {"sha": SHA, "ref": PR.branch}})
-        if path == RUNS:
+        if path in (RUN_LOOKUP, RUNS):
             if on_runs:
                 return on_runs(request)
             assert request.url.params["head_sha"] == SHA
-            return paged(request, "workflow_runs", [{"id": i, "head_sha": SHA} for i in runs])
+            return paged(request, "workflow_runs", [run_of(i) for i in runs])
         if path.startswith(RUNS + "/") and path.endswith("/jobs"):
             if on_jobs:
                 return on_jobs(request)
             assert request.url.params["filter"] == "latest", "a re-run's newest attempt alone"
             return paged(request, "jobs", runs[int(path.split("/")[-2])])
+        if path.startswith(RUNS + "/") and path.split("/")[-1].isdigit():
+            return httpx.Response(200, json={"run_attempt": 1})
         return httpx.Response(404, json={"message": f"not routed: {path}"})
     git = GitHubProvider(API, "o/r", "token", **kw)
     git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
@@ -106,7 +115,7 @@ def test_each_job_state_reads_as_a_check_state(status, conclusion, expected):
 
 
 @pytest.mark.parametrize("other", ["success", "failure"])
-def test_one_name_in_two_runs_reads_as_the_worse_so_another_workflow_cannot_hide_a_failure(other):
+def test_one_name_in_two_runs_of_the_ci_workflow_reads_as_the_worse(other):
     got = checks(runs={1: [job(CONTEXT_KYVERNO, "failure")], 2: [job(CONTEXT_KYVERNO, other)]})
     assert got == {CONTEXT_KYVERNO: "failure"}
 
@@ -118,7 +127,7 @@ def test_a_name_that_no_job_carries_is_not_invented():
 
 def test_a_run_of_another_commit_says_nothing_about_this_one():
     def runs(request):
-        return httpx.Response(200, json={"total_count": 1, "workflow_runs": [{"id": 1, "head_sha": "d" * 40}]})
+        return paged(request, "workflow_runs", [run_of(head_sha="d" * 40)])
 
     def jobs(request):
         raise AssertionError("the jobs of another commit's run are not read")
@@ -128,7 +137,7 @@ def test_a_run_of_another_commit_says_nothing_about_this_one():
 def test_it_asks_for_the_runs_of_the_pr_head_and_the_latest_attempt_of_each_job():
     seen = []
     provider(seen=seen).pr_status(PR)
-    runs = [r for r in seen if r.url.path == RUNS]
+    runs = [r for r in seen if r.url.path == RUN_LOOKUP]
     jobs = [r for r in seen if r.url.path.endswith("/jobs")]
     assert [r.url.params["head_sha"] for r in runs] == [SHA]
     assert [(r.url.path, r.url.params["filter"]) for r in jobs] == [(f"{RUNS}/1/jobs", "latest")]
@@ -207,3 +216,116 @@ def test_a_refused_later_page_of_runs_raises():
 def test_a_finished_pr_needs_no_read_of_its_ci(pr, state, merge_sha):
     got = provider(pr=pr, on_runs=lambda r: httpx.Response(403, json={"message": "no"})).pr_status(PR)
     assert (got.state, got.merge_sha, dict(got.checks), got.head_sha) == (state, merge_sha, {}, SHA)
+
+
+def test_ci_run_lookup_identifies_the_workflow_event_and_head():
+    seen = []
+    provider(runs={}, seen=seen).pr_status(PR)
+    request, = [r for r in seen if "/actions/" in r.url.path]
+    assert request.url.path == "/repos/o/r/actions/workflows/ci.yml/runs"
+    assert dict(request.url.params) == {"head_sha": SHA, "event": "pull_request", "per_page": "100", "page": "1"}
+
+
+@pytest.mark.parametrize("fields", [
+    {"event": "push"},
+    {"head_branch": "cmapi/CRC/r2"},                                    # another branch at the same commit
+    {"head_branch": None},
+    {"head_repository": {"full_name": "fork/r"}},                       # a fork's PR on the same commit and branch name
+    {"head_repository": None},                                          # the fork was deleted
+    {"head_repository": {"full_name": "fork/r"}, "pull_requests": [{"number": PR.number}]},
+], ids=["push", "another-branch", "no-branch", "fork", "no-repository", "fork-listing-this-pr"])
+def test_a_run_that_is_not_this_pull_requests_is_not_inspected(fields):
+    def jobs(request):
+        pytest.fail("requested the jobs of a run that is not this PR's")
+
+    got = checks(on_runs=lambda request: httpx.Response(200, json={"total_count": 1, "workflow_runs": [run_of(**fields)]}),
+                 on_jobs=jobs)
+    assert got == {}
+
+
+@pytest.mark.parametrize("pull_requests", [[], None, [{"number": 8}]], ids=["empty", "null", "another-number"])
+def test_this_prs_run_is_credited_whatever_pull_requests_holds(pull_requests):
+    """pull_requests lists open PRs that match by head_sha or head_branch, "not necessarily" the one that triggered the run
+    (github/rest-api-description, fetched 2026-12-01), and it was [] on every pull_request run measured on
+    cmapi-cluster-configs that day. The run's repository, branch, commit, event and workflow identify it."""
+    got = checks(on_runs=lambda request: httpx.Response(200, json={
+        "total_count": 1, "workflow_runs": [run_of(pull_requests=pull_requests)]}))
+    assert got == {CONTEXT_KUBECONFORM: "success", CONTEXT_KYVERNO: "success"}
+
+
+def test_the_repository_name_is_compared_without_case():
+    got = checks(on_runs=lambda request: httpx.Response(200, json={
+        "total_count": 1, "workflow_runs": [run_of(head_repository={"full_name": "O/R"})]}))
+    assert got == {CONTEXT_KUBECONFORM: "success", CONTEXT_KYVERNO: "success"}
+
+
+@pytest.mark.parametrize("observed", ["d" * 40, None])
+def test_ci_lookup_requires_the_open_pr_to_report_the_approved_head(observed):
+    def runs(request):
+        pytest.fail("requested CI without a matching approved head")
+
+    state = provider(pr={"state": "open", "head": {"sha": observed}}, on_runs=runs).pr_status(PR)
+    assert state.head_sha == observed
+    assert state.checks == {}
+
+
+def test_a_rerun_during_job_pagination_discards_the_read():
+    seen_pages = []
+
+    def handle(request):
+        path = request.url.path
+        if path.endswith("/pulls/7"):
+            return httpx.Response(200, json={"state": "open", "head": {"sha": SHA}})
+        if path.endswith("/runs"):
+            return paged(request, "workflow_runs", [run_of()])
+        if path.endswith("/1/jobs"):
+            seen_pages.append(int(request.url.params["page"]))
+            return paged(request, "jobs", [job(f"lint-{i}") for i in range(101)])
+        assert path == RUNS + "/1"
+        return httpx.Response(200, json={"id": 1, "run_attempt": 2})
+
+    git = GitHubProvider(API, "o/r", "token")
+    git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
+    assert git.pr_status(PR).checks == {}
+    assert seen_pages == [1, 2]
+
+
+def test_a_list_answer_without_its_key_reads_as_empty():
+    assert checks(on_runs=lambda request: httpx.Response(200, json={"total_count": 0})) == {}
+
+
+def test_the_ci_workflow_file_is_ci_yml_unless_configured():
+    from cmapi.core.git import make_provider
+
+    assert GitHubProvider(API, "o/r", "token").ci_workflow == "ci.yml"
+    assert make_provider("github", API, "o/r", "token").ci_workflow == "ci.yml"
+    assert make_provider("github", API, "o/r", "token", ci_workflow="validate.yaml").ci_workflow == "validate.yaml"
+    seen = []
+
+    def handle(request):
+        seen.append(request.url.path)
+        if request.url.path == "/repos/o/r/pulls/7":
+            return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": SHA, "ref": PR.branch}})
+        if request.url.path == "/repos/o/r/actions/workflows/validate.yaml/runs":
+            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [run_of(5)]})
+        if request.url.path == RUNS + "/5/jobs":
+            return httpx.Response(200, json={"total_count": 1, "jobs": [job(CONTEXT_KYVERNO)]})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    git = GitHubProvider(API, "o/r", "token", ci_workflow="validate.yaml")
+    git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
+    assert dict(git.pr_status(PR).checks) == {CONTEXT_KYVERNO: "success"}
+    assert "/repos/o/r/actions/workflows/validate.yaml/runs" in seen and RUN_LOOKUP not in seen
+
+
+@pytest.mark.parametrize("value,ok", [("ci.yml", True), ("validate.yaml", True), (None, True),
+                                      (".github/workflows/ci.yml", False), ("ci", False), ("../ci.yml", False),
+                                      ("ci.yml?event=push", False), ("", False), (7, False), (True, False)])
+def test_the_configured_ci_workflow_is_a_file_name(value, ok):
+    """GET .../actions/workflows/{workflow_id}/runs takes "the workflow file name" (REST docs, fetched 2026-12-01): one path
+    segment. A path, or text that would change the URL, stops the start."""
+    from cmapi.core.config import _git_problems
+
+    problems = _git_problems({} if value is None else {"ciWorkflow": value})
+    assert (problems == []) is ok, problems
+    assert ok or "git.ciWorkflow" in problems[0]

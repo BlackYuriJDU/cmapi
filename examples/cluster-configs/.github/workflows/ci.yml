@@ -2,8 +2,9 @@
 # name before it merges a bot pull request, read through the Actions API (cmapi/src/cmapi/jobs/pr_checks.py,
 # GitHubProvider.external_ci, #60): ci/kubeconform and ci/kyverno. Each job reports a check run of the same name, from the GitHub
 # Actions app, which is what branch protection requires; so the names below are the contract, and renaming one makes every
-# request wait until delivery.syncTimeout and fail. The worker never posts these two; it posts the third, cmapi/check, as a
-# commit status.
+# request wait until delivery.syncTimeout and fail. The worker reads this workflow alone, by its file name (ci.yml, or the name
+# in instance.git.ciWorkflow), and only its pull_request runs. The worker never posts these two; it posts the third,
+# cmapi/check, as a commit status.
 # Actions are pinned by the commit of their release tag; the two CLIs by version and SHA-256, the ones cmapi's image pins.
 name: ci
 

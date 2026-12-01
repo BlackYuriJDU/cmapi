@@ -86,7 +86,10 @@ def folder(root: Path) -> Path:
 
 def test_the_workflows_job_names_are_the_check_runs_the_worker_waits_for():
     """A check run of a workflow job takes the job's name: renaming one makes every request wait for syncTimeout and fail."""
-    wf = yaml.safe_load((TEMPLATE / "workflows/ci.yml").read_text())
+    from cmapi.core.git.github import GitHubProvider
+
+    # The worker asks GitHub for this workflow by its file name, and for its pull_request runs alone (#60).
+    wf = yaml.safe_load((TEMPLATE / "workflows" / GitHubProvider.CI_WORKFLOW).read_text())
     assert sorted(job["name"] for job in wf["jobs"].values()) == sorted(CI_CONTEXTS)
     assert wf[True]["pull_request"]["branches"] == ["main"], "on: pull_request to main (PyYAML reads the key on as True)"
     assert wf["permissions"] == {"contents": "read"}

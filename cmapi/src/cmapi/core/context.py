@@ -161,7 +161,8 @@ def build_context(settings: Settings, *, start_registry: bool = True, import_sou
                         credentials_dir=settings.git_credentials_dir, ssh_dir=settings.git_ssh_dir,
                         known_hosts_dir=settings.git_known_hosts_dir, ca_bundle=settings.git_ca_bundle or settings.ca_bundle,
                         username=g.get("username"), commit_email=g.get("commitEmail"), host_checks=bool(g.get("hostChecks", True)),
-                        post_status=bool(g.get("postStatus", False)), size_limit=settings.git_workdir_limit_bytes)
+                        post_status=bool(g.get("postStatus", False)), ci_workflow=g.get("ciWorkflow"),
+                        size_limit=settings.git_workdir_limit_bytes)
     validator = CliValidator(settings.policies_dir, schema_location=os.environ.get("CMAPI_KUBECONFORM_SCHEMAS") or None,
                              kubernetes_version=os.environ.get("CMAPI_KUBERNETES_VERSION") or None,
                              policy=cfg.policy, environments=cfg.allowed_environments, bundle=bundle,

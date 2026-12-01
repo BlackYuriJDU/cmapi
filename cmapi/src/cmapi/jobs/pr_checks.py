@@ -7,10 +7,11 @@ On a host whose own CI reports ci/* (git.external_ci: GitHub, from the config re
 #60) the worker reads those two contexts and never posts them: it posts cmapi/check alone, so the checks that branch protection
 pins to the GitHub Actions app come from a runner the worker does not hold. A context not reported yet is a wait, polled at
 delivery.pollInterval, spending no attempts and bounded by delivery.syncTimeout from when the job was queued; past that the
-request is failed. A failed one ends the wait at once. The local validators still run once CI has finished: CI's green does
-not excuse what they refuse. On the Gitea stand-in, which has no runner, the worker posts ci/* from those validators, as it
-always has: what is left of #60 there goes with the stand-in (#85). GitHub never posts ci/* (posts_ci): with
-instance.git.hostChecks false it reads no CI, and posts cmapi/check alone when postStatus is on.
+request is failed. A failed one ends the wait at once. CI counts for the approved head alone: a PR that the host reports on
+another head has moved, so nothing is waited for and the cmapi check fails. The local validators still run once CI has
+finished: CI's green does not excuse what they refuse. On the Gitea stand-in, which has no runner, the worker posts ci/* from
+those validators, as it always has: what is left of #60 there goes with the stand-in (#85). GitHub never posts ci/*
+(posts_ci): with instance.git.hostChecks false it reads no CI, and posts cmapi/check alone when postStatus is on.
 
 Since #286 the checks are one job and the merge another (Fable's design, 2). When every check passes, the merge check runs
 (git merge-tree and the plan's base; a refusal before any apply is superseded), then: with delivery.mode apply a create or a
@@ -68,7 +69,10 @@ def _pr_checks(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobR
     ci = {c: status.checks.get(c, "pending") for c in CI_CONTEXTS} if ctx.git.external_ci else {}
     ci_failed = [c for c, state in ci.items() if state == "failure"]
     ci_waiting = [c for c, state in ci.items() if state == "pending"]
-    if ci_waiting and not ci_failed:
+    # The CI above is the CI of the head the host's PR is on. open_pr stored that head as the approved one (pr.head_sha), so
+    # another head here is a head that moved: it is failed, never waited for, and its CI is never credited to the approved head.
+    ci_head_ok = not ctx.git.external_ci or status.head_sha == pr.head_sha
+    if ci_head_ok and ci_waiting and not ci_failed:
         _wait_for_ci(ctx, repo, jobs, row, job, pr, ci_waiting)
         return
     head = ctx.git.branch_head(pr.branch) or pr.head_sha
@@ -85,7 +89,7 @@ def _pr_checks(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobR
         outside = sorted(ctx.git.changed_paths(head) - set(row.plan["files"]))
     except IncompleteList as exc:      # a list that the host cut cannot show that nothing is outside the plan: the check fails
         outside = [f"a list that is not complete: {exc}"]
-    cmapi_ok = not outside and head == pr.head_sha and tree == expected and plan_hash(actual) == row.plan_hash
+    cmapi_ok = ci_head_ok and not outside and head == pr.head_sha and tree == expected and plan_hash(actual) == row.plan_hash
     if cmapi_ok and row.action == "delete":
         # tree holds only the manifests: a delete's head holds nothing of the folder, at any depth, or the posted check would
         # pass a head that keeps a path, which a person could then merge by hand (#616).
@@ -143,7 +147,9 @@ def _pr_checks(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobR
                {"findings": [f.message for f in findings], "head": head})
     if errors or not cmapi_ok or ci_failed:
         # The Policies tab lists a CI refusal beside the plan-time ones (#302), with the request it failed.
-        why = (f"the pull request touches paths outside the plan: {', '.join(outside[:3])}" if outside else
+        why = (f"the Git host reports the pull request on {(status.head_sha or 'no head')[:8]}, not on the approved head "
+               f"{pr.head_sha[:8]}" if not ci_head_ok else
+               f"the pull request touches paths outside the plan: {', '.join(outside[:3])}" if outside else
                f"the head moved from {pr.head_sha[:8]} to {head[:8]} after the pull request was opened" if head != pr.head_sha else
                f"the head differs from the approved plan {row.plan_hash[:12]}")
         extra = [{"source": "cmapi", "policy": "cmapi-check", "rule": None, "kyvernoRule": None, "path": None,
@@ -153,6 +159,8 @@ def _pr_checks(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobR
         record_ci(repo.s, ctx, row, errors, extra)
         if head != pr.head_sha:
             repo.event(row, "head_moved", "ci", f"PR head moved from {pr.head_sha[:8]} to {head[:8]} after approval")
+        elif not ci_head_ok:
+            repo.event(row, "head_moved", "ci", why)
         repo.move(row, E.PR_FAILED, "ci", "checks failed")
         end_pr(ctx, repo, jobs, row, "its checks failed; the request is failed and may be retried")
         jobs.done(job)

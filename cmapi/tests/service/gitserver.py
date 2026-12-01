@@ -259,6 +259,19 @@ def sshd(root: Path) -> Iterator[dict[str, object]]:
 
 # --------------------------------------------------------------------------- a stub of GitHub's PR API over a real bare repository
 
+def _actions_page(request, key, items):
+    import httpx
+
+    page = int(request.url.params.get("page", 1))
+    size = min(100, int(request.url.params.get("per_page", 30)))
+    end = page * size
+    headers = {}
+    if end < len(items):
+        next_url = request.url.copy_set_param("page", str(page + 1))
+        headers["Link"] = f'<{next_url}>; rel="next"'
+    return httpx.Response(200, json={"total_count": len(items), key: items[end - size:end]}, headers=headers)
+
+
 class StubGitHub:
     """GitHub's REST paths that core/git/github.py calls for the PR, served over a real bare repository: a merge is a real merge
     commit on main, made with git merge-tree and refused on a conflict, as GitHub refuses an unmergeable PR (405). Shaped by
@@ -298,10 +311,12 @@ class StubGitHub:
         p = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", ok=(0, 1))
         return p.stdout.decode().strip() or None
 
-    def run_workflow(self, sha: str, jobs: dict[str, str | None]) -> dict:
+    def run_workflow(self, pr_number: int, sha: str, jobs: dict[str, str | None]) -> dict:
         """One workflow run on sha, shaped as GET actions/runs and actions/runs/{id}/jobs answer it."""
         run_id = 46_000_000_000 + len(self.runs)
-        run = {"id": run_id, "head_sha": sha, "path": ".github/workflows/ci.yml", "event": "pull_request",
+        run = {"id": run_id, "run_attempt": 1, "head_sha": sha, "path": ".github/workflows/ci.yml", "event": "pull_request",
+               "head_branch": self.prs[pr_number]["ref"], "head_repository": {"full_name": self.repo.removeprefix("/repos/")},
+               "pull_requests": [{"number": pr_number}],
                "jobs": [{"id": run_id * 10 + i, "run_id": run_id, "name": name, "head_sha": sha,
                          "status": "in_progress" if conclusion is None else "completed", "conclusion": conclusion}
                         for i, (name, conclusion) in enumerate(jobs.items())]}
@@ -358,7 +373,7 @@ class StubGitHub:
             self.opened += 1
             self.prs[n] = {"ref": body["head"], "state": "open", "merged": False, "sha": self.head(body["head"]), "title": body["title"]}
             if self.workflow is not None:          # on: pull_request (opened)
-                self.run_workflow(self.prs[n]["sha"], self.workflow)
+                self.run_workflow(n, self.prs[n]["sha"], self.workflow)
             if self.fail.get("pr_open") == "after":
                 del self.fail["pr_open"]
                 return httpx.Response(502, json={"message": "stub: opened, then failed"})
@@ -415,13 +430,20 @@ class StubGitHub:
         if m and request.method == "GET":          # served as GitHub serves it; the adapter must not read it as CI (#60)
             sts = [{"context": c, "state": st} for c, st in self.statuses.get(m[1], {}).items()]
             return httpx.Response(200, json={"state": "success", "statuses": sts, "total_count": len(sts)})
-        if path == "/actions/runs" and request.method == "GET":
+        if path == "/actions/workflows/ci.yml/runs" and request.method == "GET":
             sha = request.url.params.get("head_sha")
-            runs = [{k: v for k, v in r.items() if k != "jobs"} for r in self.runs if sha is None or r["head_sha"] == sha]
-            return httpx.Response(200, json={"total_count": len(runs), "workflow_runs": runs})
-        m = _re.fullmatch(r"/actions/runs/(\d+)/jobs", path)
+            event = request.url.params.get("event")
+            runs = [{k: v for k, v in r.items() if k != "jobs"} for r in self.runs
+                    if r["path"] == ".github/workflows/ci.yml" and (event is None or r["event"] == event)
+                    and (sha is None or r["head_sha"] == sha)]
+            return _actions_page(request, "workflow_runs", runs)
+        m = _re.fullmatch(r"/actions/runs/(\d+)(/jobs)?", path)
         if m and request.method == "GET":
+            run = next((r for r in self.runs if r["id"] == int(m[1])), None)
+            if run is None:
+                return httpx.Response(404, json={"message": "Not Found"})
+            if not m[2]:
+                return httpx.Response(200, json={k: v for k, v in run.items() if k != "jobs"})
             assert request.url.params.get("filter") == "latest", "a re-run's newest attempt alone"
-            jobs = next((r["jobs"] for r in self.runs if r["id"] == int(m[1])), [])
-            return httpx.Response(200, json={"total_count": len(jobs), "jobs": jobs})
+            return _actions_page(request, "jobs", run["jobs"])
         raise AssertionError(f"{request.method} {path} is not a call the GitHub adapter makes")
