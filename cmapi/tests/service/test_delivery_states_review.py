@@ -155,3 +155,27 @@ def test_pr_checks_uses_the_worker_contexts_validator_slots(tmp_path, monkeypatc
     monkeypatch.setattr(CliValidator, "_kubeconform", lambda *a: pytest.fail("PR check bypassed worker admission"))
     with slots.hold(), pytest.raises(ValidatorBusy, match="busy"):
         checks._pr_checks(ctx, Repo(), Jobs(), r, NS())
+
+
+def test_pr_checks_refuses_ci_when_the_rest_and_approved_heads_disagree(monkeypatch):
+    from unittest.mock import Mock
+    from cmapi.core.render.manifests import plan_hash
+
+    checks = importlib.import_module("cmapi.jobs.pr_checks")
+    r, repo, jobs = row(), Repo(), Jobs()
+    r.env, r.plan_hash = "dev", plan_hash(r.plan["files"])
+    git = Mock(external_ci=True, post_statuses=True, posts_ci=False)
+    git.pr_status.return_value = PrStatus("open", {}, head_sha=MERGE)
+    git.branch_head.return_value = HEAD
+    git.changed_paths.return_value = set()
+    git.tree_files.return_value = r.plan["files"]
+    git.read_folder.return_value = ({}, HEAD)
+    ctx = NS(git=git, pipeline=NS(validator=NS(validate=lambda *a, **kw: [])), cfg=NS(raw_instance={"instance": {}}))
+    monkeypatch.setattr(checks, "_wait_for_ci", lambda *a: pytest.fail("waited on a different head"))
+    monkeypatch.setattr(checks, "record_ci", Mock())
+    repo.s = None
+    checks._pr_checks(ctx, repo, jobs, r, NS())
+    assert r.status == "failed" and jobs.queued == ["git_cleanup"]
+    assert "head_moved" in repo.seen, "the timeline says why: the host's PR is on another head"
+    assert git.set_check.call_args.args[:3] == (HEAD, "cmapi/check", "failure")
+    git.merge_check.assert_not_called()

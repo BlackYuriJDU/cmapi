@@ -1,21 +1,31 @@
 """GitHub: the Git layer for every branch, commit and read in the worker (core/git/workspace.py), and REST for the PR (#286).
 
 The worker writes the request branch with git, pushes it with a lease, and deletes it with a lease. GitHub's REST API opens the
-PR, reads its state, merges it pinned to a sha, comments and closes. Nothing reads the Checks API: a fine-grained token cannot
-call it (BUG-69, #279). Host CI is optional and off by default (instance.git.hostChecks): when it is on, pr_status reads the
-commit statuses alone. The worker posts its own checks as commit statuses only when host CI or instance.git.postStatus is on
-(the arbitration, row 11).
+PR, reads its state, merges it pinned to a sha, comments and closes.
+
+Host CI is on by default (instance.git.hostChecks, #60): the config repository's GitHub Actions run kubeconform and Kyverno, and
+pr_status reads their outcome as the workflow jobs ci/kubeconform and ci/kyverno of the PR head, through the Actions API: the
+runs of one workflow file (instance.git.ciWorkflow, ci.yml unless set) for the pull_request event, never a job of that name
+in another workflow or in a push run. Not the commit statuses: an Actions job reports a check run, never a commit status
+(measured on cmapi-cluster-configs, 2026-12-01), and a status can be posted by any token that holds Commit statuses write, the
+bot's included. Not the Checks API either: a fine-grained token has no Checks permission (BUG-69, #279), while "Actions" read
+covers the runs and jobs endpoints (GitHub, "Permissions required for fine-grained personal access tokens", fetched
+2026-12-01). The worker posts one commit status, cmapi/check, and never a ci/* context on GitHub. With hostChecks false it
+reads no CI and posts nothing unless instance.git.postStatus is on (the arbitration of #286, row 11).
 
 The API process has no Git layer: the bot's SSH key is mounted in the worker alone (F2), so plan-time reads of a folder, the
 branch head and the log go through the contents, branches and commits endpoints with the bot's token, as before #286 (the
 arbitration, row 12: for PR-A).
 
 The bot account's token: Contents read and write (git fetch and push over HTTPS, and the reads above), Pull requests read and
-write, Metadata read; Commit statuses read and write only with host CI or postStatus. Endpoints as documented by GitHub (2026-11):
+write, Metadata read; with host CI on (the default), Actions read and Commit statuses read and write; Commit statuses read and
+write alone with postStatus. Endpoints as documented by GitHub (2026-11, 2026-12):
 
     GET  /repos/{o}/{r}/pulls?head=&state=open      POST /repos/{o}/{r}/pulls          GET /repos/{o}/{r}/pulls/{n}
     PUT  /repos/{o}/{r}/pulls/{n}/merge {sha}       PATCH /repos/{o}/{r}/pulls/{n}     POST /repos/{o}/{r}/issues/{n}/comments
-    GET  /repos/{o}/{r}/commits/{sha}/status        POST /repos/{o}/{r}/statuses/{sha} GET /repos/{o}/{r}/pulls?state=open (list)
+    GET  /repos/{o}/{r}/actions/workflows/{file}/runs?head_sha=&event=pull_request
+    GET  /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest         GET /repos/{o}/{r}/actions/runs/{id}
+    POST /repos/{o}/{r}/statuses/{sha}              GET /repos/{o}/{r}/pulls?state=open (list)
     The API process, reads only: GET /repos/{o}/{r}/branches/{b}, /contents/{path}?ref= (the folder's tree sha), /commits?sha=,
     /git/commits/{sha}, /git/trees/{sha}[?recursive=1] (the folder read_folder reads, and the one a delete lists, #616),
     /git/blobs/{sha} (a manifest)
@@ -36,14 +46,34 @@ def _worse(a: CheckState | None, b: CheckState) -> CheckState:
     return max(a or b, b, key=("success", "pending", "failure").index)
 
 
+def _job_state(job: Mapping[str, Any]) -> CheckState:
+    """What one workflow job says about a required check (the rule of #87, e6300b8c, on the job that reports the check run).
+    Unfinished is pending, whatever else the job carries; a null conclusion has not reported an outcome yet, even when status
+    already says completed. Finished is a pass only on success. GitHub's branch protection also passes skipped and neutral, but
+    here ci/* is the evidence that the validation ran and passed, and a skipped job validated nothing, so they fail."""
+    conclusion = job.get("conclusion")
+    if job.get("status") != "completed" or conclusion is None:
+        return "pending"
+    return "success" if conclusion == "success" else "failure"
+
+
 class GitHubProvider(HostGitProvider):
     name = "github"
+    posts_ci = False         # ci/* come from the repository's Actions or from nobody; the worker posts cmapi/check alone (#60)
     MAX_PAGES = 100      # 10,000 entries: past this a host is not answering a list, and a partial list must not read as complete
+    # "This endpoint will return up to 1,000 results for each search when using the following parameters: ... head_sha" (REST
+    # docs, Workflow runs, fetched 2026-12-01): that many runs on one commit may be a list GitHub cut.
+    MAX_RUNS_PER_SHA = 1000
+    # The file name, under .github/workflows/, of the config repository's workflow whose jobs are the CI: "You can replace
+    # workflow_id with the workflow file name. For example, you could use main.yaml" (REST docs, List workflow runs for a
+    # workflow, fetched 2026-12-01). The template's name (examples/cluster-configs/.github/workflows/ci.yml).
+    CI_WORKFLOW = "ci.yml"
 
-    def __init__(self, api_url: str, repository: str, token: str, *, workspace=None, host_checks: bool = False,
-                 post_status: bool = False, **kw: Any):
+    def __init__(self, api_url: str, repository: str, token: str, *, workspace=None, host_checks: bool = True,
+                 post_status: bool = False, ci_workflow: str | None = None, **kw: Any):
         super().__init__(api_url, repository, token, **kw)
         self.workspace = workspace
+        self.ci_workflow = ci_workflow or self.CI_WORKFLOW
         self.external_ci = bool(host_checks)
         self.post_statuses = bool(host_checks or post_status)
 
@@ -219,17 +249,20 @@ class GitHubProvider(HostGitProvider):
         return existing
 
     def _pages(self, operation: str, path: str, key: str | None, **params: Any) -> list[Mapping[str, Any]]:
-        """Every entry of a paginated list, or GitUnavailable: an unread page could hold the answer. The Link header says only
+        """Every entry of a paginated list, or GitUnavailable: an unread page could hold the answer."""
+        return [entry for batch in self._page_batches(operation, path, key, **params) for entry in batch]
+
+    def _page_batches(self, operation: str, path: str, key: str | None, **params: Any) -> Iterable[list[Mapping[str, Any]]]:
+        """The same list, one page at a time, for a caller that must know how many pages it read. The Link header says only
         whether there is a next page. Its URL is not called, because this client sends the token with every request."""
-        entries: list[Mapping[str, Any]] = []
         for page in range(1, self.MAX_PAGES + 1):
             r = self._call(operation, "GET", path, params={**params, "per_page": 100, "page": page}, ok=(200,))
             if r.status_code != 200:
                 raise GitUnavailable(f"{operation}: GET {path} page {page}: {r.status_code} {self.host_text(r, 200)}")
             body = r.json()
-            entries.extend((body.get(key) or []) if key else body)
+            yield ((body.get(key) or []) if key else body)
             if "next" not in r.links:
-                return entries
+                return
         raise GitUnavailable(f"{operation}: GET {path} has more than {self.MAX_PAGES} pages")
 
     def list_open(self, prefix: str) -> list[PrRef]:
@@ -247,12 +280,53 @@ class GitHubProvider(HostGitProvider):
             merged = bool(p.get("merged"))
             return PrStatus(state="merged" if merged else "closed", checks={}, merge_sha=p.get("merge_commit_sha") if merged else None,
                             head_sha=head)
-        checks: dict[str, CheckState] = {}
-        if self.external_ci:          # host CI on: the commit statuses, never the Checks API
-            for st in self._pages("status_read", f"{self._repo()}/commits/{head}/status", "statuses"):
-                reported: CheckState = {"success": "success", "pending": "pending"}.get(st["state"], "failure")
-                checks[st["context"]] = _worse(checks.get(st["context"]), reported)
+        # CI counts only for the head this request approved (pr.head_sha, the head the PR was opened on). A PR the host reports
+        # on another head, or on none, gives no CI: the worker fails its cmapi check on the head_sha returned here.
+        checks = self._actions_checks(pr) if self.external_ci and head and head == pr.head_sha else {}
         return PrStatus(state="open", checks=checks, head_sha=head)
+
+    def _actions_checks(self, pr: PrRef) -> dict[str, CheckState]:
+        """The jobs of the CI workflow's pull_request runs on the approved head, by job name: a job named ci/kyverno is the
+        check run ci/kyverno that branch protection requires (measured: the job and its check run share their name and id).
+        The workflow is asked for by its file name, so a job of that name in another workflow says nothing, and by its event,
+        so a push run does not either. A run is this PR's when it is on the PR's commit and branch in this repository:
+        head_sha, head_branch and head_repository.full_name are required fields of a run (github/rest-api-description,
+        workflow-run, fetched 2026-12-01), and a fork's PR on the same commit and branch name carries the fork as its
+        head_repository. Not pull_requests: it holds only "Pull requests that are open with a head_sha or head_branch that
+        matches the workflow run", "do not necessarily indicate pull requests that triggered the run" (the same schema), and
+        was empty on every pull_request run of cmapi-cluster-configs measured 2026-12-01, so requiring it could leave every
+        request waiting. Two jobs of one name read as the worse. filter=latest reads a re-run's newest attempt. Commit
+        statuses are not read: the worker's own token can post those."""
+        head = pr.head_sha
+        workflow = f"{self._repo()}/actions/workflows/{quote(self.ci_workflow, safe='')}"
+        runs = self._pages("ci_runs", f"{workflow}/runs", "workflow_runs", head_sha=head, event="pull_request")
+        if len(runs) >= self.MAX_RUNS_PER_SHA:
+            raise IncompleteList(f"{len(runs)} workflow runs on {head[:8]}: GitHub lists at most {self.MAX_RUNS_PER_SHA}")
+        checks: dict[str, CheckState] = {}
+        for run in runs:
+            # The filters are GitHub's; a run of another commit or event says nothing about this PR.
+            if run.get("head_sha") != head or run.get("event") != "pull_request":
+                continue
+            # A fork's PR, or another branch at the same commit, is not this PR. GitHub's names do not tell case apart.
+            source = ((run.get("head_repository") or {}).get("full_name") or "").lower()
+            if run.get("head_branch") != pr.branch or source != self.repository.lower():
+                continue
+            path = f"{self._repo()}/actions/runs/{run['id']}"
+            pages = 0
+            for jobs in self._page_batches("ci_jobs", f"{path}/jobs", "jobs", filter="latest"):
+                pages += 1
+                for job in jobs:
+                    checks[job["name"]] = _worse(checks.get(job["name"]), _job_state(job))
+            if pages > 1:
+                # Each page asked for the latest attempt on its own, so a re-run that started between two pages mixes two
+                # attempts. run_attempt is "1 for first attempt and higher if the workflow was re-run" (github/rest-api-
+                # description, workflow-run, fetched 2026-12-01). One page is one answer and needs no second read.
+                latest = self._call("ci_runs", "GET", path, ok=(200,))
+                if latest.status_code != 200:
+                    raise GitUnavailable(f"ci_runs: GET {path}: {latest.status_code} {self.host_text(latest, 200)}")
+                if latest.json().get("run_attempt") != run.get("run_attempt"):
+                    return {}           # nothing is known this poll: each context reads as pending, and the next poll reads again
+        return checks
 
     def set_check(self, sha: str, context: str, state: CheckState, description: str, target_url: str | None = None) -> None:
         body: dict[str, Any] = {"context": context, "state": state, "description": description[:140]}

@@ -114,6 +114,7 @@ class GitProvider(Protocol):
     branch and a PR; nothing pushes to the default branch."""
     external_ci: bool
     post_statuses: bool
+    posts_ci: bool
     def read_folder(self, path: str, ref: str | None = None) -> tuple[dict[str, str], str]: ...  # files, commit sha
     def list_folder(self, path: str, ref: str | None = None) -> tuple[dict[str, str], str]: ...  # {path: blob|commit}, sha
     def push_request_branch(self, req: Any) -> Any: ...                  # BranchRequest -> PushResult

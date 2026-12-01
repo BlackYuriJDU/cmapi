@@ -418,6 +418,7 @@ The instance itself is configured in `config/`:
 | `authz-roles.yaml` | Which Keycloak roles grant which permissions, optionally limited to some environments |
 | `metadata-keys.yaml` | Label and annotation rules, `emailDomains` |
 | `clusters.yaml` | `OCP_LOCAL` and its simulated size for capacity |
+| `capacity.yaml` | The overcommit and the warning threshold of the simulated capacity, for each environment |
 
 The API docs at http://localhost:8000/docs list every endpoint. Click **Authorize** and paste a
 token from section 5:
@@ -613,7 +614,7 @@ docker rm -f cmapi-keycloak
 | CI | kubeconform and the Kyverno CLI, run by the API itself | The Git host's CI |
 | Argo CD | A stand-in in the API's worker: server-side apply of the merged folder, confirmed by a read; deletes wait for an operator's prune confirmation | Argo CD with `Prune=confirm` |
 | Cluster | k3s, kind or yours | OpenShift, one cmapi-reader per cluster |
-| Capacity | Simulated from `config/clusters.yaml` | cmapi-capacity with Thanos snapshots |
+| Capacity | Simulated from `config/clusters.yaml` and `config/capacity.yaml` | cmapi-capacity with Thanos snapshots |
 | Request store | In memory (lost on restart) | PostgreSQL |
 
 What has been verified, and where:

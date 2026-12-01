@@ -1,0 +1,713 @@
+diff --git a/cmapi/src/cmapi/core/config.py b/cmapi/src/cmapi/core/config.py
+--- a/cmapi/src/cmapi/core/config.py
++++ b/cmapi/src/cmapi/core/config.py
+@@ -11,7 +11,8 @@
+ - instance.yaml's identity.groupPath can name a group;
+ - plugins.yaml, when the instance has one, names only plugins of this build, and its overrides for this instance name
+   only served environments (core/plugins.py);
+-- instance.yaml's git.url is a URL the Git layer may use, git.hostChecks is a boolean, git.username one line (#286);
++- instance.yaml's git.url is a URL the Git layer may use, git.hostChecks is a boolean, git.username one line (#286),
++  git.ciWorkflow a workflow's file name (#60);
+ - instance.yaml's clusterTLS names only served environments, each with a boolean insecureSkipTLSVerify (core/clustertls.py, #434);
+ - instance.yaml's directory maps each name to a list of environments, an http(s) url and an optional http(s) portalUrl, the
+   shape environment_not_served reads on every refusal (#674);
+@@ -26,6 +27,7 @@
+ from __future__ import annotations
+ 
+ import hashlib
++import re
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any, Mapping
+@@ -218,6 +220,10 @@
+     for key in ("hostChecks", "postStatus"):
+         if not isinstance(git.get(key, False), bool):
+             problems.append(f"instance.yaml: git.{key} is true or false")
++    workflow = git.get("ciWorkflow")
++    # One path segment of GET .../actions/workflows/{file}/runs: a path such as .github/workflows/ci.yml is another route.
++    if workflow is not None and (not isinstance(workflow, str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", workflow)):
++        problems.append("instance.yaml: git.ciWorkflow is a workflow's file name, such as ci.yml, with no folder")
+     email = git.get("commitEmail")
+     if email is not None and (not isinstance(email, str) or "@" not in email or any(c.isspace() or c in "<>" for c in email)):
+         problems.append("instance.yaml: git.commitEmail is one address, such as the bot account's no-reply address")
+diff --git a/cmapi/src/cmapi/core/context.py b/cmapi/src/cmapi/core/context.py
+--- a/cmapi/src/cmapi/core/context.py
++++ b/cmapi/src/cmapi/core/context.py
+@@ -161,7 +161,8 @@
+                         credentials_dir=settings.git_credentials_dir, ssh_dir=settings.git_ssh_dir,
+                         known_hosts_dir=settings.git_known_hosts_dir, ca_bundle=settings.git_ca_bundle or settings.ca_bundle,
+                         username=g.get("username"), commit_email=g.get("commitEmail"), host_checks=bool(g.get("hostChecks", True)),
+-                        post_status=bool(g.get("postStatus", False)), size_limit=settings.git_workdir_limit_bytes)
++                        post_status=bool(g.get("postStatus", False)), ci_workflow=g.get("ciWorkflow"),
++                        size_limit=settings.git_workdir_limit_bytes)
+     validator = CliValidator(settings.policies_dir, schema_location=os.environ.get("CMAPI_KUBECONFORM_SCHEMAS") or None,
+                              kubernetes_version=os.environ.get("CMAPI_KUBERNETES_VERSION") or None,
+                              policy=cfg.policy, environments=cfg.allowed_environments, bundle=bundle,
+diff --git a/cmapi/src/cmapi/core/git/__init__.py b/cmapi/src/cmapi/core/git/__init__.py
+--- a/cmapi/src/cmapi/core/git/__init__.py
++++ b/cmapi/src/cmapi/core/git/__init__.py
+@@ -37,7 +37,8 @@
+                   workdir: Path | str | None = None, credentials_dir: Path | str = "/etc/cmapi/git-bot",
+                   ssh_dir: Path | str | None = None, known_hosts_dir: Path | str | None = None,
+                   ca_bundle: Path | str | None = None, username: str | None = None, commit_email: str | None = None,
+-                  host_checks: bool = True, post_status: bool = False, size_limit: int = 1 << 30) -> HostGitProvider:
++                  host_checks: bool = True, post_status: bool = False, ci_workflow: str | None = None,
++                  size_limit: int = 1 << 30) -> HostGitProvider:
+     """git_layer: the worker writes through the Git layer; the API process reads through the host API (F2)."""
+     if kind not in PROVIDERS:
+         raise ValueError(f"unknown git provider {kind}; one of {sorted(PROVIDERS)}")
+@@ -48,7 +49,8 @@
+                                      credentials_dir=credentials_dir, ssh_dir=ssh_dir, known_hosts_dir=known_hosts_dir,
+                                      ca_bundle=ca_bundle, username=username, commit_email=commit_email, size_limit=size_limit)
+         return PROVIDERS[kind](api_url, repository, token, default_branch=default_branch, verify=verify, web_url=web_url,
+-                               basic_auth=basic_auth, workspace=workspace, host_checks=host_checks, post_status=post_status)
++                               basic_auth=basic_auth, workspace=workspace, host_checks=host_checks, post_status=post_status,
++                               ci_workflow=ci_workflow)
+     return PROVIDERS[kind](api_url, repository, token, default_branch=default_branch, verify=verify, web_url=web_url,
+                            basic_auth=basic_auth)
+ 
+diff --git a/cmapi/src/cmapi/core/git/github.py b/cmapi/src/cmapi/core/git/github.py
+--- a/cmapi/src/cmapi/core/git/github.py
++++ b/cmapi/src/cmapi/core/git/github.py
+@@ -4,13 +4,14 @@
+ PR, reads its state, merges it pinned to a sha, comments and closes.
+ 
+ Host CI is on by default (instance.git.hostChecks, #60): the config repository's GitHub Actions run kubeconform and Kyverno, and
+-pr_status reads their outcome as the workflow jobs ci/kubeconform and ci/kyverno of the PR head, through the Actions API. Not
+-the commit statuses: an Actions job reports a check run, never a commit status (measured on cmapi-cluster-configs, 2026-12-01),
+-and a status can be posted by any token that holds Commit statuses write, the bot's included. Not the Checks API either: a
+-fine-grained token has no Checks permission (BUG-69, #279), while "Actions" read covers the runs and jobs endpoints (GitHub,
+-"Permissions required for fine-grained personal access tokens", fetched 2026-12-01). The worker posts one commit status,
+-cmapi/check, and never a ci/* context on GitHub. With hostChecks false it reads no CI and posts nothing unless
+-instance.git.postStatus is on (the arbitration of #286, row 11).
++pr_status reads their outcome as the workflow jobs ci/kubeconform and ci/kyverno of the PR head, through the Actions API: the
++runs of one workflow file (instance.git.ciWorkflow, ci.yml unless set) for the pull_request event, never a job of that name
++in another workflow or in a push run. Not the commit statuses: an Actions job reports a check run, never a commit status
++(measured on cmapi-cluster-configs, 2026-12-01), and a status can be posted by any token that holds Commit statuses write, the
++bot's included. Not the Checks API either: a fine-grained token has no Checks permission (BUG-69, #279), while "Actions" read
++covers the runs and jobs endpoints (GitHub, "Permissions required for fine-grained personal access tokens", fetched
++2026-12-01). The worker posts one commit status, cmapi/check, and never a ci/* context on GitHub. With hostChecks false it
++reads no CI and posts nothing unless instance.git.postStatus is on (the arbitration of #286, row 11).
+ 
+ The API process has no Git layer: the bot's SSH key is mounted in the worker alone (F2), so plan-time reads of a folder, the
+ branch head and the log go through the contents, branches and commits endpoints with the bot's token, as before #286 (the
+@@ -22,7 +23,8 @@
+ 
+     GET  /repos/{o}/{r}/pulls?head=&state=open      POST /repos/{o}/{r}/pulls          GET /repos/{o}/{r}/pulls/{n}
+     PUT  /repos/{o}/{r}/pulls/{n}/merge {sha}       PATCH /repos/{o}/{r}/pulls/{n}     POST /repos/{o}/{r}/issues/{n}/comments
+-    GET  /repos/{o}/{r}/actions/runs?head_sha=      GET /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest
++    GET  /repos/{o}/{r}/actions/workflows/{file}/runs?head_sha=&event=pull_request
++    GET  /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest         GET /repos/{o}/{r}/actions/runs/{id}
+     POST /repos/{o}/{r}/statuses/{sha}              GET /repos/{o}/{r}/pulls?state=open (list)
+     The API process, reads only: GET /repos/{o}/{r}/branches/{b}, /contents/{path}?ref= (the folder's tree sha), /commits?sha=,
+     /git/commits/{sha}, /git/trees/{sha}[?recursive=1] (the folder read_folder reads, and the one a delete lists, #616),
+@@ -62,11 +64,16 @@
+     # "This endpoint will return up to 1,000 results for each search when using the following parameters: ... head_sha" (REST
+     # docs, Workflow runs, fetched 2026-12-01): that many runs on one commit may be a list GitHub cut.
+     MAX_RUNS_PER_SHA = 1000
++    # The file name, under .github/workflows/, of the config repository's workflow whose jobs are the CI: "You can replace
++    # workflow_id with the workflow file name. For example, you could use main.yaml" (REST docs, List workflow runs for a
++    # workflow, fetched 2026-12-01). The template's name (examples/cluster-configs/.github/workflows/ci.yml).
++    CI_WORKFLOW = "ci.yml"
+ 
+     def __init__(self, api_url: str, repository: str, token: str, *, workspace=None, host_checks: bool = True,
+-                 post_status: bool = False, **kw: Any):
++                 post_status: bool = False, ci_workflow: str | None = None, **kw: Any):
+         super().__init__(api_url, repository, token, **kw)
+         self.workspace = workspace
++        self.ci_workflow = ci_workflow or self.CI_WORKFLOW
+         self.external_ci = bool(host_checks)
+         self.post_statuses = bool(host_checks or post_status)
+ 
+@@ -242,17 +249,20 @@
+         return existing
+ 
+     def _pages(self, operation: str, path: str, key: str | None, **params: Any) -> list[Mapping[str, Any]]:
+-        """Every entry of a paginated list, or GitUnavailable: an unread page could hold the answer. The Link header says only
++        """Every entry of a paginated list, or GitUnavailable: an unread page could hold the answer."""
++        return [entry for batch in self._page_batches(operation, path, key, **params) for entry in batch]
++
++    def _page_batches(self, operation: str, path: str, key: str | None, **params: Any) -> Iterable[list[Mapping[str, Any]]]:
++        """The same list, one page at a time, for a caller that must know how many pages it read. The Link header says only
+         whether there is a next page. Its URL is not called, because this client sends the token with every request."""
+-        entries: list[Mapping[str, Any]] = []
+         for page in range(1, self.MAX_PAGES + 1):
+             r = self._call(operation, "GET", path, params={**params, "per_page": 100, "page": page}, ok=(200,))
+             if r.status_code != 200:
+                 raise GitUnavailable(f"{operation}: GET {path} page {page}: {r.status_code} {self.host_text(r, 200)}")
+             body = r.json()
+-            entries.extend((body.get(key) or []) if key else body)
++            yield ((body.get(key) or []) if key else body)
+             if "next" not in r.links:
+-                return entries
++                return
+         raise GitUnavailable(f"{operation}: GET {path} has more than {self.MAX_PAGES} pages")
+ 
+     def list_open(self, prefix: str) -> list[PrRef]:
+@@ -270,22 +280,52 @@
+             merged = bool(p.get("merged"))
+             return PrStatus(state="merged" if merged else "closed", checks={}, merge_sha=p.get("merge_commit_sha") if merged else None,
+                             head_sha=head)
+-        return PrStatus(state="open", checks=self._actions_checks(head) if self.external_ci else {}, head_sha=head)
++        # CI counts only for the head this request approved (pr.head_sha, the head the PR was opened on). A PR the host reports
++        # on another head, or on none, gives no CI: the worker fails its cmapi check on the head_sha returned here.
++        checks = self._actions_checks(pr) if self.external_ci and head and head == pr.head_sha else {}
++        return PrStatus(state="open", checks=checks, head_sha=head)
+ 
+-    def _actions_checks(self, head: str) -> dict[str, CheckState]:
+-        """The workflow jobs of every Actions run on the PR head, by job name: a job named ci/kyverno is the check run
+-        ci/kyverno that branch protection requires (measured: the job and its check run share their name and id). filter=latest
+-        reads a re-run's newest attempt alone. Two jobs of one name read as the worse, so a job of another workflow that passes
+-        never hides the failure of the configured one. Commit statuses are not read: the worker's own token can post those."""
+-        runs = self._pages("ci_runs", f"{self._repo()}/actions/runs", "workflow_runs", head_sha=head)
++    def _actions_checks(self, pr: PrRef) -> dict[str, CheckState]:
++        """The jobs of the CI workflow's pull_request runs on the approved head, by job name: a job named ci/kyverno is the
++        check run ci/kyverno that branch protection requires (measured: the job and its check run share their name and id).
++        The workflow is asked for by its file name, so a job of that name in another workflow says nothing, and by its event,
++        so a push run does not either. A run is this PR's when it is on the PR's commit and branch in this repository:
++        head_sha, head_branch and head_repository.full_name are required fields of a run (github/rest-api-description,
++        workflow-run, fetched 2026-12-01), and a fork's PR on the same commit and branch name carries the fork as its
++        head_repository. Not pull_requests: it holds only "Pull requests that are open with a head_sha or head_branch that
++        matches the workflow run", "do not necessarily indicate pull requests that triggered the run" (the same schema), and
++        was empty on every pull_request run of cmapi-cluster-configs measured 2026-12-01, so requiring it could leave every
++        request waiting. Two jobs of one name read as the worse. filter=latest reads a re-run's newest attempt. Commit
++        statuses are not read: the worker's own token can post those."""
++        head = pr.head_sha
++        workflow = f"{self._repo()}/actions/workflows/{quote(self.ci_workflow, safe='')}"
++        runs = self._pages("ci_runs", f"{workflow}/runs", "workflow_runs", head_sha=head, event="pull_request")
+         if len(runs) >= self.MAX_RUNS_PER_SHA:
+             raise IncompleteList(f"{len(runs)} workflow runs on {head[:8]}: GitHub lists at most {self.MAX_RUNS_PER_SHA}")
+         checks: dict[str, CheckState] = {}
+         for run in runs:
+-            if run.get("head_sha") != head:     # the filter is GitHub's; a run of another commit says nothing about this one
++            # The filters are GitHub's; a run of another commit or event says nothing about this PR.
++            if run.get("head_sha") != head or run.get("event") != "pull_request":
+                 continue
+-            for job in self._pages("ci_jobs", f"{self._repo()}/actions/runs/{run['id']}/jobs", "jobs", filter="latest"):
+-                checks[job["name"]] = _worse(checks.get(job["name"]), _job_state(job))
++            # A fork's PR, or another branch at the same commit, is not this PR. GitHub's names do not tell case apart.
++            source = ((run.get("head_repository") or {}).get("full_name") or "").lower()
++            if run.get("head_branch") != pr.branch or source != self.repository.lower():
++                continue
++            path = f"{self._repo()}/actions/runs/{run['id']}"
++            pages = 0
++            for jobs in self._page_batches("ci_jobs", f"{path}/jobs", "jobs", filter="latest"):
++                pages += 1
++                for job in jobs:
++                    checks[job["name"]] = _worse(checks.get(job["name"]), _job_state(job))
++            if pages > 1:
++                # Each page asked for the latest attempt on its own, so a re-run that started between two pages mixes two
++                # attempts. run_attempt is "1 for first attempt and higher if the workflow was re-run" (github/rest-api-
++                # description, workflow-run, fetched 2026-12-01). One page is one answer and needs no second read.
++                latest = self._call("ci_runs", "GET", path, ok=(200,))
++                if latest.status_code != 200:
++                    raise GitUnavailable(f"ci_runs: GET {path}: {latest.status_code} {self.host_text(latest, 200)}")
++                if latest.json().get("run_attempt") != run.get("run_attempt"):
++                    return {}           # nothing is known this poll: each context reads as pending, and the next poll reads again
+         return checks
+ 
+     def set_check(self, sha: str, context: str, state: CheckState, description: str, target_url: str | None = None) -> None:
+diff --git a/cmapi/src/cmapi/jobs/pr_checks.py b/cmapi/src/cmapi/jobs/pr_checks.py
+--- a/cmapi/src/cmapi/jobs/pr_checks.py
++++ b/cmapi/src/cmapi/jobs/pr_checks.py
+@@ -7,10 +7,11 @@
+ #60) the worker reads those two contexts and never posts them: it posts cmapi/check alone, so the checks that branch protection
+ pins to the GitHub Actions app come from a runner the worker does not hold. A context not reported yet is a wait, polled at
+ delivery.pollInterval, spending no attempts and bounded by delivery.syncTimeout from when the job was queued; past that the
+-request is failed. A failed one ends the wait at once. The local validators still run once CI has finished: CI's green does
+-not excuse what they refuse. On the Gitea stand-in, which has no runner, the worker posts ci/* from those validators, as it
+-always has: what is left of #60 there goes with the stand-in (#85). GitHub never posts ci/* (posts_ci): with
+-instance.git.hostChecks false it reads no CI, and posts cmapi/check alone when postStatus is on.
++request is failed. A failed one ends the wait at once. CI counts for the approved head alone: a PR that the host reports on
++another head has moved, so nothing is waited for and the cmapi check fails. The local validators still run once CI has
++finished: CI's green does not excuse what they refuse. On the Gitea stand-in, which has no runner, the worker posts ci/* from
++those validators, as it always has: what is left of #60 there goes with the stand-in (#85). GitHub never posts ci/*
++(posts_ci): with instance.git.hostChecks false it reads no CI, and posts cmapi/check alone when postStatus is on.
+ 
+ Since #286 the checks are one job and the merge another (Fable's design, 2). When every check passes, the merge check runs
+ (git merge-tree and the plan's base; a refusal before any apply is superseded), then: with delivery.mode apply a create or a
+@@ -68,7 +69,10 @@
+     ci = {c: status.checks.get(c, "pending") for c in CI_CONTEXTS} if ctx.git.external_ci else {}
+     ci_failed = [c for c, state in ci.items() if state == "failure"]
+     ci_waiting = [c for c, state in ci.items() if state == "pending"]
+-    if ci_waiting and not ci_failed:
++    # The CI above is the CI of the head the host's PR is on. open_pr stored that head as the approved one (pr.head_sha), so
++    # another head here is a head that moved: it is failed, never waited for, and its CI is never credited to the approved head.
++    ci_head_ok = not ctx.git.external_ci or status.head_sha == pr.head_sha
++    if ci_head_ok and ci_waiting and not ci_failed:
+         _wait_for_ci(ctx, repo, jobs, row, job, pr, ci_waiting)
+         return
+     head = ctx.git.branch_head(pr.branch) or pr.head_sha
+@@ -85,7 +89,7 @@
+         outside = sorted(ctx.git.changed_paths(head) - set(row.plan["files"]))
+     except IncompleteList as exc:      # a list that the host cut cannot show that nothing is outside the plan: the check fails
+         outside = [f"a list that is not complete: {exc}"]
+-    cmapi_ok = not outside and head == pr.head_sha and tree == expected and plan_hash(actual) == row.plan_hash
++    cmapi_ok = ci_head_ok and not outside and head == pr.head_sha and tree == expected and plan_hash(actual) == row.plan_hash
+     if cmapi_ok and row.action == "delete":
+         # tree holds only the manifests: a delete's head holds nothing of the folder, at any depth, or the posted check would
+         # pass a head that keeps a path, which a person could then merge by hand (#616).
+@@ -143,7 +147,9 @@
+                {"findings": [f.message for f in findings], "head": head})
+     if errors or not cmapi_ok or ci_failed:
+         # The Policies tab lists a CI refusal beside the plan-time ones (#302), with the request it failed.
+-        why = (f"the pull request touches paths outside the plan: {', '.join(outside[:3])}" if outside else
++        why = (f"the Git host reports the pull request on {(status.head_sha or 'no head')[:8]}, not on the approved head "
++               f"{pr.head_sha[:8]}" if not ci_head_ok else
++               f"the pull request touches paths outside the plan: {', '.join(outside[:3])}" if outside else
+                f"the head moved from {pr.head_sha[:8]} to {head[:8]} after the pull request was opened" if head != pr.head_sha else
+                f"the head differs from the approved plan {row.plan_hash[:12]}")
+         extra = [{"source": "cmapi", "policy": "cmapi-check", "rule": None, "kyvernoRule": None, "path": None,
+@@ -153,6 +159,8 @@
+         record_ci(repo.s, ctx, row, errors, extra)
+         if head != pr.head_sha:
+             repo.event(row, "head_moved", "ci", f"PR head moved from {pr.head_sha[:8]} to {head[:8]} after approval")
++        elif not ci_head_ok:
++            repo.event(row, "head_moved", "ci", why)
+         repo.move(row, E.PR_FAILED, "ci", "checks failed")
+         end_pr(ctx, repo, jobs, row, "its checks failed; the request is failed and may be retried")
+         jobs.done(job)
+diff --git a/cmapi/tests/core/test_config_repo_ci.py b/cmapi/tests/core/test_config_repo_ci.py
+--- a/cmapi/tests/core/test_config_repo_ci.py
++++ b/cmapi/tests/core/test_config_repo_ci.py
+@@ -86,7 +86,10 @@
+ 
+ def test_the_workflows_job_names_are_the_check_runs_the_worker_waits_for():
+     """A check run of a workflow job takes the job's name: renaming one makes every request wait for syncTimeout and fail."""
+-    wf = yaml.safe_load((TEMPLATE / "workflows/ci.yml").read_text())
++    from cmapi.core.git.github import GitHubProvider
++
++    # The worker asks GitHub for this workflow by its file name, and for its pull_request runs alone (#60).
++    wf = yaml.safe_load((TEMPLATE / "workflows" / GitHubProvider.CI_WORKFLOW).read_text())
+     assert sorted(job["name"] for job in wf["jobs"].values()) == sorted(CI_CONTEXTS)
+     assert wf[True]["pull_request"]["branches"] == ["main"], "on: pull_request to main (PyYAML reads the key on as True)"
+     assert wf["permissions"] == {"contents": "read"}
+diff --git a/cmapi/tests/service/gitserver.py b/cmapi/tests/service/gitserver.py
+--- a/cmapi/tests/service/gitserver.py
++++ b/cmapi/tests/service/gitserver.py
+@@ -259,6 +259,19 @@
+ 
+ # --------------------------------------------------------------------------- a stub of GitHub's PR API over a real bare repository
+ 
++def _actions_page(request, key, items):
++    import httpx
++
++    page = int(request.url.params.get("page", 1))
++    size = min(100, int(request.url.params.get("per_page", 30)))
++    end = page * size
++    headers = {}
++    if end < len(items):
++        next_url = request.url.copy_set_param("page", str(page + 1))
++        headers["Link"] = f'<{next_url}>; rel="next"'
++    return httpx.Response(200, json={"total_count": len(items), key: items[end - size:end]}, headers=headers)
++
++
+ class StubGitHub:
+     """GitHub's REST paths that core/git/github.py calls for the PR, served over a real bare repository: a merge is a real merge
+     commit on main, made with git merge-tree and refused on a conflict, as GitHub refuses an unmergeable PR (405). Shaped by
+@@ -298,10 +311,12 @@
+         p = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", ok=(0, 1))
+         return p.stdout.decode().strip() or None
+ 
+-    def run_workflow(self, sha: str, jobs: dict[str, str | None]) -> dict:
++    def run_workflow(self, pr_number: int, sha: str, jobs: dict[str, str | None]) -> dict:
+         """One workflow run on sha, shaped as GET actions/runs and actions/runs/{id}/jobs answer it."""
+         run_id = 46_000_000_000 + len(self.runs)
+-        run = {"id": run_id, "head_sha": sha, "path": ".github/workflows/ci.yml", "event": "pull_request",
++        run = {"id": run_id, "run_attempt": 1, "head_sha": sha, "path": ".github/workflows/ci.yml", "event": "pull_request",
++               "head_branch": self.prs[pr_number]["ref"], "head_repository": {"full_name": self.repo.removeprefix("/repos/")},
++               "pull_requests": [{"number": pr_number}],
+                "jobs": [{"id": run_id * 10 + i, "run_id": run_id, "name": name, "head_sha": sha,
+                          "status": "in_progress" if conclusion is None else "completed", "conclusion": conclusion}
+                         for i, (name, conclusion) in enumerate(jobs.items())]}
+@@ -358,7 +373,7 @@
+             self.opened += 1
+             self.prs[n] = {"ref": body["head"], "state": "open", "merged": False, "sha": self.head(body["head"]), "title": body["title"]}
+             if self.workflow is not None:          # on: pull_request (opened)
+-                self.run_workflow(self.prs[n]["sha"], self.workflow)
++                self.run_workflow(n, self.prs[n]["sha"], self.workflow)
+             if self.fail.get("pr_open") == "after":
+                 del self.fail["pr_open"]
+                 return httpx.Response(502, json={"message": "stub: opened, then failed"})
+@@ -415,13 +430,20 @@
+         if m and request.method == "GET":          # served as GitHub serves it; the adapter must not read it as CI (#60)
+             sts = [{"context": c, "state": st} for c, st in self.statuses.get(m[1], {}).items()]
+             return httpx.Response(200, json={"state": "success", "statuses": sts, "total_count": len(sts)})
+-        if path == "/actions/runs" and request.method == "GET":
++        if path == "/actions/workflows/ci.yml/runs" and request.method == "GET":
+             sha = request.url.params.get("head_sha")
+-            runs = [{k: v for k, v in r.items() if k != "jobs"} for r in self.runs if sha is None or r["head_sha"] == sha]
+-            return httpx.Response(200, json={"total_count": len(runs), "workflow_runs": runs})
+-        m = _re.fullmatch(r"/actions/runs/(\d+)/jobs", path)
++            event = request.url.params.get("event")
++            runs = [{k: v for k, v in r.items() if k != "jobs"} for r in self.runs
++                    if r["path"] == ".github/workflows/ci.yml" and (event is None or r["event"] == event)
++                    and (sha is None or r["head_sha"] == sha)]
++            return _actions_page(request, "workflow_runs", runs)
++        m = _re.fullmatch(r"/actions/runs/(\d+)(/jobs)?", path)
+         if m and request.method == "GET":
++            run = next((r for r in self.runs if r["id"] == int(m[1])), None)
++            if run is None:
++                return httpx.Response(404, json={"message": "Not Found"})
++            if not m[2]:
++                return httpx.Response(200, json={k: v for k, v in run.items() if k != "jobs"})
+             assert request.url.params.get("filter") == "latest", "a re-run's newest attempt alone"
+-            jobs = next((r["jobs"] for r in self.runs if r["id"] == int(m[1])), [])
+-            return httpx.Response(200, json={"total_count": len(jobs), "jobs": jobs})
++            return _actions_page(request, "jobs", run["jobs"])
+         raise AssertionError(f"{request.method} {path} is not a call the GitHub adapter makes")
+diff --git a/cmapi/tests/service/test_delivery_states_review.py b/cmapi/tests/service/test_delivery_states_review.py
+--- a/cmapi/tests/service/test_delivery_states_review.py
++++ b/cmapi/tests/service/test_delivery_states_review.py
+@@ -155,3 +155,27 @@
+     monkeypatch.setattr(CliValidator, "_kubeconform", lambda *a: pytest.fail("PR check bypassed worker admission"))
+     with slots.hold(), pytest.raises(ValidatorBusy, match="busy"):
+         checks._pr_checks(ctx, Repo(), Jobs(), r, NS())
++
++
++def test_pr_checks_refuses_ci_when_the_rest_and_approved_heads_disagree(monkeypatch):
++    from unittest.mock import Mock
++    from cmapi.core.render.manifests import plan_hash
++
++    checks = importlib.import_module("cmapi.jobs.pr_checks")
++    r, repo, jobs = row(), Repo(), Jobs()
++    r.env, r.plan_hash = "dev", plan_hash(r.plan["files"])
++    git = Mock(external_ci=True, post_statuses=True, posts_ci=False)
++    git.pr_status.return_value = PrStatus("open", {}, head_sha=MERGE)
++    git.branch_head.return_value = HEAD
++    git.changed_paths.return_value = set()
++    git.tree_files.return_value = r.plan["files"]
++    git.read_folder.return_value = ({}, HEAD)
++    ctx = NS(git=git, pipeline=NS(validator=NS(validate=lambda *a, **kw: [])), cfg=NS(raw_instance={"instance": {}}))
++    monkeypatch.setattr(checks, "_wait_for_ci", lambda *a: pytest.fail("waited on a different head"))
++    monkeypatch.setattr(checks, "record_ci", Mock())
++    repo.s = None
++    checks._pr_checks(ctx, repo, jobs, r, NS())
++    assert r.status == "failed" and jobs.queued == ["git_cleanup"]
++    assert "head_moved" in repo.seen, "the timeline says why: the host's PR is on another head"
++    assert git.set_check.call_args.args[:3] == (HEAD, "cmapi/check", "failure")
++    git.merge_check.assert_not_called()
+diff --git a/cmapi/tests/service/test_git_layer.py b/cmapi/tests/service/test_git_layer.py
+--- a/cmapi/tests/service/test_git_layer.py
++++ b/cmapi/tests/service/test_git_layer.py
+@@ -656,9 +656,11 @@
+         seen.append(request.url.path)
+         if request.url.path.endswith("/pulls/7"):
+             return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": sha, "ref": "cmapi/CRC/r1"}})
+-        if request.url.path.endswith("/actions/runs"):
++        if request.url.path.endswith("/actions/workflows/ci.yml/runs"):
+             assert request.url.params["head_sha"] == sha
+-            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [{"id": 5, "head_sha": sha}]})
++            run = {"id": 5, "head_sha": sha, "event": "pull_request", "head_branch": "cmapi/CRC/r1",
++                   "head_repository": {"full_name": "o/r"}, "pull_requests": []}
++            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [run]})
+         if request.url.path.endswith("/actions/runs/5/jobs"):
+             return httpx.Response(200, json={"total_count": 1, "jobs": [{"name": "ci/kyverno", "status": "completed",
+                                                                         "conclusion": "success"}]})
+@@ -694,7 +696,7 @@
+     assert drive(w.ctx)[:3] == ["pr_checks", "apply", "merge"]
+     assert w.view(rid)["status"] == "synced" and len(w.host.merges) == 1
+     assert w.host.statuses == {head: {"cmapi/check": "success"}}, "the worker posts cmapi/check alone"
+-    assert ("GET", "/repos/cmapi/cluster-configs-test/actions/runs") in w.host.requests
++    assert ("GET", "/repos/cmapi/cluster-configs-test/actions/workflows/ci.yml/runs") in w.host.requests
+ 
+ 
+ @pytest.mark.parametrize("config", ["default", "hostChecks-true"])
+@@ -1080,3 +1082,14 @@
+     assert ws.contains(second, first) and not ws.contains(first, second)
+     assert ws.contains("1.2.3", first) is False and ws.contains("f" * 40, first) is False
+     ws.dispose()
++
++
++def test_stubgithub_pages_jobs_over_the_http_boundary(tmp_path):
++    host = StubGitHub(tmp_path)
++    host.runs.append({"id": 123, "jobs": [{"name": "first"}, {"name": "second"}]})
++    with httpx.Client(base_url=API, transport=httpx.MockTransport(host)) as client:
++        response = client.get(host.repo + "/actions/runs/123/jobs", params={"filter": "latest", "per_page": 1})
++        assert response.json() == {"total_count": 2, "jobs": [{"name": "first"}]}
++        last = client.get(response.links["next"]["url"])
++        assert last.json() == {"total_count": 2, "jobs": [{"name": "second"}]}
++        assert "next" not in last.links
+diff --git a/cmapi/tests/service/test_github_actions_ci.py b/cmapi/tests/service/test_github_actions_ci.py
+--- a/cmapi/tests/service/test_github_actions_ci.py
++++ b/cmapi/tests/service/test_github_actions_ci.py
+@@ -17,8 +17,15 @@
+ API = "https://github.test"
+ PR = PrRef(7, "https://github.test/o/r/pull/7", "cmapi/CRC/r1", SHA)
+ RUNS = "/repos/o/r/actions/runs"
++RUN_LOOKUP = "/repos/o/r/actions/workflows/ci.yml/runs"
+ 
+ 
++def run_of(run_id=1, **fields):
++    """One pull_request run of this PR as GitHub lists it. pull_requests is empty, as measured on cmapi-cluster-configs."""
++    return {"id": run_id, "run_attempt": 1, "head_sha": SHA, "event": "pull_request", "head_branch": PR.branch,
++            "head_repository": {"full_name": "o/r"}, "pull_requests": [], **fields}
++
++
+ def job(name, conclusion="success", status="completed"):
+     return {"name": name, "status": status, "conclusion": conclusion, "head_sha": SHA}
+ 
+@@ -44,16 +51,18 @@
+         assert "/status" not in path, "a commit status is never read as CI: the bot's token can post one (#60)"
+         if path == "/repos/o/r/pulls/7":
+             return httpx.Response(200, json=pr or {"state": "open", "merged": False, "head": {"sha": SHA, "ref": PR.branch}})
+-        if path == RUNS:
++        if path in (RUN_LOOKUP, RUNS):
+             if on_runs:
+                 return on_runs(request)
+             assert request.url.params["head_sha"] == SHA
+-            return paged(request, "workflow_runs", [{"id": i, "head_sha": SHA} for i in runs])
++            return paged(request, "workflow_runs", [run_of(i) for i in runs])
+         if path.startswith(RUNS + "/") and path.endswith("/jobs"):
+             if on_jobs:
+                 return on_jobs(request)
+             assert request.url.params["filter"] == "latest", "a re-run's newest attempt alone"
+             return paged(request, "jobs", runs[int(path.split("/")[-2])])
++        if path.startswith(RUNS + "/") and path.split("/")[-1].isdigit():
++            return httpx.Response(200, json={"run_attempt": 1})
+         return httpx.Response(404, json={"message": f"not routed: {path}"})
+     git = GitHubProvider(API, "o/r", "token", **kw)
+     git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
+@@ -106,7 +115,7 @@
+ 
+ 
+ @pytest.mark.parametrize("other", ["success", "failure"])
+-def test_one_name_in_two_runs_reads_as_the_worse_so_another_workflow_cannot_hide_a_failure(other):
++def test_one_name_in_two_runs_of_the_ci_workflow_reads_as_the_worse(other):
+     got = checks(runs={1: [job(CONTEXT_KYVERNO, "failure")], 2: [job(CONTEXT_KYVERNO, other)]})
+     assert got == {CONTEXT_KYVERNO: "failure"}
+ 
+@@ -118,7 +127,7 @@
+ 
+ def test_a_run_of_another_commit_says_nothing_about_this_one():
+     def runs(request):
+-        return httpx.Response(200, json={"total_count": 1, "workflow_runs": [{"id": 1, "head_sha": "d" * 40}]})
++        return paged(request, "workflow_runs", [run_of(head_sha="d" * 40)])
+ 
+     def jobs(request):
+         raise AssertionError("the jobs of another commit's run are not read")
+@@ -128,7 +137,7 @@
+ def test_it_asks_for_the_runs_of_the_pr_head_and_the_latest_attempt_of_each_job():
+     seen = []
+     provider(seen=seen).pr_status(PR)
+-    runs = [r for r in seen if r.url.path == RUNS]
++    runs = [r for r in seen if r.url.path == RUN_LOOKUP]
+     jobs = [r for r in seen if r.url.path.endswith("/jobs")]
+     assert [r.url.params["head_sha"] for r in runs] == [SHA]
+     assert [(r.url.path, r.url.params["filter"]) for r in jobs] == [(f"{RUNS}/1/jobs", "latest")]
+@@ -207,3 +216,116 @@
+ def test_a_finished_pr_needs_no_read_of_its_ci(pr, state, merge_sha):
+     got = provider(pr=pr, on_runs=lambda r: httpx.Response(403, json={"message": "no"})).pr_status(PR)
+     assert (got.state, got.merge_sha, dict(got.checks), got.head_sha) == (state, merge_sha, {}, SHA)
++
++
++def test_ci_run_lookup_identifies_the_workflow_event_and_head():
++    seen = []
++    provider(runs={}, seen=seen).pr_status(PR)
++    request, = [r for r in seen if "/actions/" in r.url.path]
++    assert request.url.path == "/repos/o/r/actions/workflows/ci.yml/runs"
++    assert dict(request.url.params) == {"head_sha": SHA, "event": "pull_request", "per_page": "100", "page": "1"}
++
++
++@pytest.mark.parametrize("fields", [
++    {"event": "push"},
++    {"head_branch": "cmapi/CRC/r2"},                                    # another branch at the same commit
++    {"head_branch": None},
++    {"head_repository": {"full_name": "fork/r"}},                       # a fork's PR on the same commit and branch name
++    {"head_repository": None},                                          # the fork was deleted
++    {"head_repository": {"full_name": "fork/r"}, "pull_requests": [{"number": PR.number}]},
++], ids=["push", "another-branch", "no-branch", "fork", "no-repository", "fork-listing-this-pr"])
++def test_a_run_that_is_not_this_pull_requests_is_not_inspected(fields):
++    def jobs(request):
++        pytest.fail("requested the jobs of a run that is not this PR's")
++
++    got = checks(on_runs=lambda request: httpx.Response(200, json={"total_count": 1, "workflow_runs": [run_of(**fields)]}),
++                 on_jobs=jobs)
++    assert got == {}
++
++
++@pytest.mark.parametrize("pull_requests", [[], None, [{"number": 8}]], ids=["empty", "null", "another-number"])
++def test_this_prs_run_is_credited_whatever_pull_requests_holds(pull_requests):
++    """pull_requests lists open PRs that match by head_sha or head_branch, "not necessarily" the one that triggered the run
++    (github/rest-api-description, fetched 2026-12-01), and it was [] on every pull_request run measured on
++    cmapi-cluster-configs that day. The run's repository, branch, commit, event and workflow identify it."""
++    got = checks(on_runs=lambda request: httpx.Response(200, json={
++        "total_count": 1, "workflow_runs": [run_of(pull_requests=pull_requests)]}))
++    assert got == {CONTEXT_KUBECONFORM: "success", CONTEXT_KYVERNO: "success"}
++
++
++def test_the_repository_name_is_compared_without_case():
++    got = checks(on_runs=lambda request: httpx.Response(200, json={
++        "total_count": 1, "workflow_runs": [run_of(head_repository={"full_name": "O/R"})]}))
++    assert got == {CONTEXT_KUBECONFORM: "success", CONTEXT_KYVERNO: "success"}
++
++
++@pytest.mark.parametrize("observed", ["d" * 40, None])
++def test_ci_lookup_requires_the_open_pr_to_report_the_approved_head(observed):
++    def runs(request):
++        pytest.fail("requested CI without a matching approved head")
++
++    state = provider(pr={"state": "open", "head": {"sha": observed}}, on_runs=runs).pr_status(PR)
++    assert state.head_sha == observed
++    assert state.checks == {}
++
++
++def test_a_rerun_during_job_pagination_discards_the_read():
++    seen_pages = []
++
++    def handle(request):
++        path = request.url.path
++        if path.endswith("/pulls/7"):
++            return httpx.Response(200, json={"state": "open", "head": {"sha": SHA}})
++        if path.endswith("/runs"):
++            return paged(request, "workflow_runs", [run_of()])
++        if path.endswith("/1/jobs"):
++            seen_pages.append(int(request.url.params["page"]))
++            return paged(request, "jobs", [job(f"lint-{i}") for i in range(101)])
++        assert path == RUNS + "/1"
++        return httpx.Response(200, json={"id": 1, "run_attempt": 2})
++
++    git = GitHubProvider(API, "o/r", "token")
++    git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
++    assert git.pr_status(PR).checks == {}
++    assert seen_pages == [1, 2]
++
++
++def test_a_list_answer_without_its_key_reads_as_empty():
++    assert checks(on_runs=lambda request: httpx.Response(200, json={"total_count": 0})) == {}
++
++
++def test_the_ci_workflow_file_is_ci_yml_unless_configured():
++    from cmapi.core.git import make_provider
++
++    assert GitHubProvider(API, "o/r", "token").ci_workflow == "ci.yml"
++    assert make_provider("github", API, "o/r", "token").ci_workflow == "ci.yml"
++    assert make_provider("github", API, "o/r", "token", ci_workflow="validate.yaml").ci_workflow == "validate.yaml"
++    seen = []
++
++    def handle(request):
++        seen.append(request.url.path)
++        if request.url.path == "/repos/o/r/pulls/7":
++            return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": SHA, "ref": PR.branch}})
++        if request.url.path == "/repos/o/r/actions/workflows/validate.yaml/runs":
++            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [run_of(5)]})
++        if request.url.path == RUNS + "/5/jobs":
++            return httpx.Response(200, json={"total_count": 1, "jobs": [job(CONTEXT_KYVERNO)]})
++        return httpx.Response(404, json={"message": "Not Found"})
++
++    git = GitHubProvider(API, "o/r", "token", ci_workflow="validate.yaml")
++    git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
++    assert dict(git.pr_status(PR).checks) == {CONTEXT_KYVERNO: "success"}
++    assert "/repos/o/r/actions/workflows/validate.yaml/runs" in seen and RUN_LOOKUP not in seen
++
++
++@pytest.mark.parametrize("value,ok", [("ci.yml", True), ("validate.yaml", True), (None, True),
++                                      (".github/workflows/ci.yml", False), ("ci", False), ("../ci.yml", False),
++                                      ("ci.yml?event=push", False), ("", False), (7, False), (True, False)])
++def test_the_configured_ci_workflow_is_a_file_name(value, ok):
++    """GET .../actions/workflows/{workflow_id}/runs takes "the workflow file name" (REST docs, fetched 2026-12-01): one path
++    segment. A path, or text that would change the URL, stops the start."""
++    from cmapi.core.config import _git_problems
++
++    problems = _git_problems({} if value is None else {"ciWorkflow": value})
++    assert (problems == []) is ok, problems
++    assert ok or "git.ciWorkflow" in problems[0]
+diff --git a/docs/02-technical-design-v2.md b/docs/02-technical-design-v2.md
+--- a/docs/02-technical-design-v2.md
++++ b/docs/02-technical-design-v2.md
+@@ -1900,7 +1900,7 @@
+ 1. The planner returns facts (action, environment, namespace age, quota increase, usage ratios, capacity result).
+ 2. The engine applies environment, then pattern, then thresholds, then any auto-approval policy and its guards, and returns an ApprovalRequirement: rule name, required count, approving group and every reason.
+ 3. Core stores it in the approvals table and the request waits in pending\_approval; approvers act through POST /requests/{id}:approve or :reject (see Approval of record in Design and Architecture). Nothing is written to Git until the count is met.
+-4. Once the count is met the request is approved and the bot opens the PR. The Git host's CI runs the Kyverno bundle and kubeconform (on GitHub, the configuration repository's Actions jobs `ci/kubeconform` and `ci/kyverno`), and `cmapi/check` confirms that the request is approved and the PR head matches the plan. The worker posts `cmapi/check` alone and never a `ci/*` context, so the CI it waits for comes from a runner it does not hold (#60). It reads CI from the Actions API, not from commit statuses, which its own token can post. Requiring the checks for every merge, the bot's included, needs branch protection with `ci/*` pinned to the GitHub Actions app (#227). The Gitea stand-in has no runner: there the worker still posts all three (#85 retires it).
++4. Once the count is met the request is approved and the bot opens the PR. The Git host's CI runs the Kyverno bundle and kubeconform (on GitHub, the configuration repository's Actions jobs `ci/kubeconform` and `ci/kyverno`), and `cmapi/check` confirms that the request is approved and the PR head matches the plan. The worker posts `cmapi/check` alone and never a `ci/*` context, so the CI it waits for comes from a runner it does not hold (#60). It reads CI from the Actions API, not from commit statuses, which its own token can post: the jobs of one workflow file (`instance.git.ciWorkflow`, `ci.yml` by default) in its `pull_request` runs on the approved head, so a job of the same name in another workflow or in a push run is not CI, and CI of another head is never credited to the approved one. Requiring the checks for every merge, the bot's included, needs branch protection with `ci/*` pinned to the GitHub Actions app (#227). The Gitea stand-in has no runner: there the worker still posts all three (#85 retires it).
+ 5. A timeout job marks a request still in pending\_approval as timeout after timeoutHours; no PR exists yet, so nothing in Git changes.
+ 
+ Rule changes are PRs to this file and are versioned with the API; every ChangeRequest records the rules version it was evaluated against.
+diff --git a/docs/13-crc-deployment.md b/docs/13-crc-deployment.md
+--- a/docs/13-crc-deployment.md
++++ b/docs/13-crc-deployment.md
+@@ -624,7 +624,7 @@
+ 
+ Nothing is ever pushed to `main`. A merge that fails after the apply leaves the request in `merge_failed`, with its PR, its branch and the namespace's lock kept, and `CmapiMergeFailed` fires; `:retry` merges it.
+ 
+-**Host checks (#60).** `instance.git.hostChecks` is `true`: the repository's GitHub Actions (`examples/cluster-configs/.github/workflows/ci.yml`) run kubeconform and Kyverno on each PR, and `pr_checks` waits for the jobs `ci/kubeconform` and `ci/kyverno` of the PR head, read through the Actions API, until `delivery.syncTimeout`. A failed job fails the request at once. The worker still runs its own validators, and posts one commit status, `cmapi/check`; it never posts a `ci/*` context, and never reads a commit status as CI, because the bot's token can post one. Each job reports a check run of its own name from the GitHub Actions app (app ID 15368, measured 2026-12-01), which is what branch protection can pin.
++**Host checks (#60).** `instance.git.hostChecks` is `true`: the repository's GitHub Actions (`examples/cluster-configs/.github/workflows/ci.yml`) run kubeconform and Kyverno on each PR, and `pr_checks` waits for the jobs `ci/kubeconform` and `ci/kyverno` of that workflow's `pull_request` run on the approved PR head (`instance.git.ciWorkflow`, `ci.yml` by default), read through the Actions API, until `delivery.syncTimeout`. A PR that GitHub reports on another head fails the request. A failed job fails the request at once. The worker still runs its own validators, and posts one commit status, `cmapi/check`; it never posts a `ci/*` context, and never reads a commit status as CI, because the bot's token can post one. Each job reports a check run of its own name from the GitHub Actions app (app ID 15368, measured 2026-12-01), which is what branch protection can pin.
+ 
+ **No branch protection (#227).** The repository is private on GitHub's free plan, which refuses branch protection (HTTP 403, "Upgrade to GitHub Pro or make this repository public"). So nothing on GitHub stops a person with write access from pushing to `main` or merging by hand. What holds instead is cmapi's own: the bot pushes only its request branches, each with a lease; the merge check refuses a folder on `main` that is not the plan's base; the merge is pinned to the applied head; and the admission policy keeps the worker out of every namespace not labelled `cmapi.net/managed=true`. A hand edit of a folder on `main` is refused at the next request, not prevented. A hand merge of a cmapi PR is adopted. The same holds for the Actions checks of #60: cmapi's worker waits for them, but only branch protection that requires `ci/kubeconform` and `ci/kyverno` from the GitHub Actions app stops a compromised worker from merging without them, and that protection needs the same upgrade (`GET .../branches/main/protection` answered 403 again on 2026-12-01).
+ 
+diff --git a/docs/18-configuration.md b/docs/18-configuration.md
+--- a/docs/18-configuration.md
++++ b/docs/18-configuration.md
+@@ -62,7 +62,7 @@
+ 
+ ## `instance.yaml`
+ 
+-The file has one key, `instance`. The chart writes it from the values `instance.*`, `auth.*`, `git.repository` and `git.webUrl` (`deploy/helm/cmapi/templates/config.yaml`). The chart has no value for `instance.git.url`, `username`, `commitEmail`, `hostChecks` or `postStatus`: set them in the ConfigMap of the plain manifests (`deploy/manifests/environments/crc/20-config.yaml` sets `url`, `username` and `hostChecks`). Examples: `examples/instances/*/instance.yaml`.
++The file has one key, `instance`. The chart writes it from the values `instance.*`, `auth.*`, `git.repository` and `git.webUrl` (`deploy/helm/cmapi/templates/config.yaml`). The chart has no value for `instance.git.url`, `username`, `commitEmail`, `hostChecks`, `ciWorkflow` or `postStatus`: set them in the ConfigMap of the plain manifests (`deploy/manifests/environments/crc/20-config.yaml` sets `url`, `username` and `hostChecks`). Examples: `examples/instances/*/instance.yaml`.
+ 
+ How to make the bot account, its token and its SSH key, and how to switch `instance.git.url` to SSH: [`docs/19`](19-setup-connections-to-git.md).
+ 
+@@ -89,7 +89,8 @@
+ | `instance.git.url` | text (URL) | `<webUrl>/<repository>.git` | The URL the worker's Git layer clones and pushes (#286): `https://host/path`, `ssh://git@host[:port]/path` or `git@host:path`. cmapi refuses `http://` and `git://` (no TLS), and a user or a token in an `https` URL (`core/git/transport.py`, `parse_remote`) |
+ | `instance.git.username` | text | `x-access-token` | For Git over HTTPS: the username sent with the token. The bot account's name, `cmapi-git-bot`, on GitHub |
+ | `instance.git.commitEmail` | text | `cmapi-git-bot@noreply.invalid` | The email of the commits' author and committer, `cmapi-git-bot`. Set it to the bot account's no-reply address on its host |
+-| `instance.git.hostChecks` | boolean | `true` | Host CI, GitHub only (#60). When `true`, the configuration repository's GitHub Actions run kubeconform and Kyverno: the worker waits for the workflow jobs `ci/kubeconform` and `ci/kyverno` of the PR head, read through the Actions API, and posts the commit status `cmapi/check` alone. It never reads a commit status as CI, since the bot's token can post one, and never calls the Checks API. The token needs Actions read and Commit statuses read and write. `false` reads no CI and posts nothing; cmapi's own checks are then the only gate. The Gitea stand-in has no runner and ignores the key |
++| `instance.git.hostChecks` | boolean | `true` | Host CI, GitHub only (#60). When `true`, the configuration repository must run the workflow `instance.git.ciWorkflow` for the `pull_request` event on this PR: the worker waits for that workflow's jobs `ci/kubeconform` and `ci/kyverno` on the approved PR head, read through the Actions API, and posts the commit status `cmapi/check` alone. It never reads a commit status as CI, since the bot's token can post one, and never calls the Checks API. The token needs Actions read and Commit statuses read and write. `false` reads no CI and posts nothing; cmapi's own checks are then the only gate. The Gitea stand-in has no runner and ignores the key |
++| `instance.git.ciWorkflow` | text (a file name) | `ci.yml` | With `hostChecks: true`: the file name, under `.github/workflows/`, of the configuration repository's workflow whose jobs are `ci/kubeconform` and `ci/kyverno`. The worker reads the runs of this workflow alone, for the `pull_request` event, so a job of the same name in another workflow, or in a run for a push, is not CI. A run is the PR's when its commit, its branch and its repository are the PR's (`head_sha`, `head_branch`, `head_repository.full_name`), so a fork's pull request on the same commit is not CI either; the run's `pull_requests` list is not read. A file name ending `.yml` or `.yaml`, with no folder; anything else stops the start (`_git_problems`, `core/config.py`). GitHub: "You can replace `workflow_id` with the workflow file name" ([List workflow runs for a workflow](https://docs.github.com/en/rest/actions/workflow-runs?apiVersion=2022-11-28#list-workflow-runs-for-a-workflow), read on 2026-12-01) |
+ | `instance.git.postStatus` | boolean | `false` | With `hostChecks: false`, still post `cmapi/check` as a commit status. On GitHub the worker never posts `ci/*`. Needs Commit statuses write |
+ | `instance.directory` | mapping | none | Where to send a caller for the other environments. Each entry has `url`, `environments` and an optional `portalUrl`. cmapi puts them in every 422 answer `environment-not-served`, and leaves out a URL that the entry does not give (`environment_not_served`, `core/config.py`; #671). `environments` is a list, and `url` and `portalUrl` are absolute http(s) URLs: another shape stops the start (`_directory_problems`) |
+ | `instance.cors.allowedOrigins` | list of origins | `[]` | The origins of other hosts that can call the API from a browser. With no key or an empty list, CORS is off. An origin is `https://host[:port]`, in lower case, or `http://localhost`, `http://127.0.0.1` or `http://[::1]`, with no path and no default port. A wildcard stops the start (`core/cors.py`) |
+diff --git a/docs/19-setup-connections-to-git.md b/docs/19-setup-connections-to-git.md
+--- a/docs/19-setup-connections-to-git.md
++++ b/docs/19-setup-connections-to-git.md
+@@ -40,10 +40,10 @@
+    | Pull requests | Read and write | Open, read, merge and close the PR, and its comments |
+    | Metadata | Read-only | Every call (GitHub sets it) |
+ 
+-   | Actions | Read-only | Host CI (`instance.git.hostChecks`, on by default): the workflow runs of the PR head and their jobs `ci/kubeconform` and `ci/kyverno` |
++   | Actions | Read-only | Host CI (`instance.git.hostChecks`, on by default): the `pull_request` runs of the workflow `instance.git.ciWorkflow` (`ci.yml`) on the PR head, and their jobs `ci/kubeconform` and `ci/kyverno` |
+    | Commit statuses | Read and write | Host CI, or `instance.git.postStatus`: posting `cmapi/check` |
+ 
+-   Do not add Checks. A fine-grained token has no Checks permission, and cmapi does not use the Checks API (BUG-69, #279). The Actions permission covers `GET /repos/{owner}/{repo}/actions/runs` and `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` ([Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens), "Repository permissions for Actions", read on 2026-12-01). Leave out Actions and Commit statuses only when both `hostChecks` and `postStatus` are `false`.
++   Do not add Checks. A fine-grained token has no Checks permission, and cmapi does not use the Checks API (BUG-69, #279). The Actions permission covers `GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs`, `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` and `GET /repos/{owner}/{repo}/actions/runs/{run_id}`, which the worker reads only after a job list of more than one page, to see that no re-run started between the pages ([Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens), "Repository permissions for Actions", read on 2026-12-01). Leave out Actions and Commit statuses only when both `hostChecks` and `postStatus` are `false`.
+ 5. Click **Generate token**, and copy it. GitHub shows it only once.
+ 
+ Load it from the clipboard on stdin, so it is on no command line, in no shell history and on no screen:
+@@ -166,7 +166,8 @@
+ | A Git operation is refused for the host key | The host's key is not in `known_hosts`, or it changed | Compare with the host's published fingerprints (section 4). Add a key only after that check |
+ | `No user exists for uid ...` from ssh | The container runs as a UID with no `/etc/passwd` entry, outside CRI-O | cmapi sets nss_wrapper for its ssh processes when this happens. On OpenShift, CRI-O adds the entry, and `/etc/passwd` stays `0644` |
+ | A PR call answers 401 or 403 | The token expired or was revoked, or a permission of section 2 is missing | A new token (section 6) |
+-| Every request fails at `pr_checks` with `ci_runs: GET .../actions/runs page 1: 403 ... Resource not accessible by personal access token` | Host CI is on and the token has no Actions read | Add **Actions: Read-only** to the token (section 2) |
+-| Requests wait at `pr_checks` ("waiting for ci/kubeconform, ci/kyverno from the Git host's CI") and fail at `delivery.syncTimeout` | The repository's workflow did not run on the PR, or its jobs are not named `ci/kubeconform` and `ci/kyverno` | Copy `examples/cluster-configs/.github/` into the repository. The job names are the contract |
++| Every request fails at `pr_checks` with `ci_runs: GET .../actions/workflows/ci.yml/runs page 1: 403 ... Resource not accessible by personal access token` | Host CI is on and the token has no Actions read | Add **Actions: Read-only** to the token (section 2) |
++| Every request fails at `pr_checks` with `ci_runs: GET .../actions/workflows/ci.yml/runs page 1: 404` | Host CI is on and the repository has no workflow file of that name | Copy `examples/cluster-configs/.github/` into the repository, or set `instance.git.ciWorkflow` to the workflow's file name (docs/18) |
++| Requests wait at `pr_checks` ("waiting for ci/kubeconform, ci/kyverno from the Git host's CI") and fail at `delivery.syncTimeout` | The workflow `instance.git.ciWorkflow` did not run for the `pull_request` event on the PR, or its jobs are not named `ci/kubeconform` and `ci/kyverno`. A job of that name in another workflow, in a run for a push, or in a run of a fork's pull request, does not count | Copy `examples/cluster-configs/.github/` into the repository. Keep the PR trigger and both job names, and keep the file name or set `instance.git.ciWorkflow` to it |
+ | Every request ends `failed` at push_branch, with "a head that is not cmapi's" | A person pushed to a `cmapi/*` branch | cmapi never overwrites a person's commit. Remove that branch on the host, then `:retry` the request |
+ | A request stays `merge_failed` | The merge was refused after the change was applied: a conflict, a moved folder, or the host refused | The reason is on the PR and on the request's timeline. Fix the cause, then `:retry`. cmapi never rolls the cluster back |
+diff --git a/docs/GLOSSARY.md b/docs/GLOSSARY.md
+--- a/docs/GLOSSARY.md
++++ b/docs/GLOSSARY.md
+@@ -120,6 +120,7 @@
+ | Git delivery, PR adapter | Git through Git itself (clone, push over HTTPS or SSH), and a thin adapter for each host's pull request API (GitHub, GitLab, Bitbucket, Gitea). The host's Contents and Checks APIs are not used. | [01-design-and-architecture.md](01-design-and-architecture.md), [core/git/](../cmapi/src/cmapi/core/git/) |
+ | `posts_ci` | A Git provider's flag: whether the worker may post `ci/kubeconform` and `ci/kyverno` from its own validators. `true` only on the Gitea stand-in; `false` on GitHub (#60). | [`core/git/base.py`](../cmapi/src/cmapi/core/git/base.py) |
+ | `instance.git.hostChecks` | `true`, the default (#60): the worker waits for `ci/kubeconform` and `ci/kyverno` from the configuration repository's GitHub Actions jobs, and posts `cmapi/check` alone. | [18-configuration.md](18-configuration.md) |
++| `instance.git.ciWorkflow` | The file name of the configuration repository's workflow whose `pull_request` runs the worker reads as host CI: `ci.yml` by default (#60). | [18-configuration.md](18-configuration.md), [`core/git/github.py`](../cmapi/src/cmapi/core/git/github.py) |
+ | `kubeconform` | The validator of the rendered manifests. It is baked into the api image with the Kyverno CLI. | [Containerfile](../cmapi/Containerfile), [18-configuration.md](18-configuration.md) |
+ | Jobs and leases | The `jobs` table holds one unit of work for the worker, with a lease. A fencing token (migration 0003) refuses the commit of a worker whose lease expired. | [16-data-model.md](16-data-model.md), [0003](../cmapi/src/cmapi/core/db/migrations/versions/0003_job_lease_generation.py) |
+ | `policy_rejections` | The table of cmapi's refusals before Git, and Kyverno's warnings on a plan that went on (migration 0006, #302). Pruned by the daily job `rejections_prune`. | [16-data-model.md](16-data-model.md), [18-configuration.md](18-configuration.md) |
+diff --git a/examples/cluster-configs/.github/workflows/ci.yml b/examples/cluster-configs/.github/workflows/ci.yml
+--- a/examples/cluster-configs/.github/workflows/ci.yml
++++ b/examples/cluster-configs/.github/workflows/ci.yml
+@@ -2,8 +2,9 @@
+ # name before it merges a bot pull request, read through the Actions API (cmapi/src/cmapi/jobs/pr_checks.py,
+ # GitHubProvider.external_ci, #60): ci/kubeconform and ci/kyverno. Each job reports a check run of the same name, from the GitHub
+ # Actions app, which is what branch protection requires; so the names below are the contract, and renaming one makes every
+-# request wait until delivery.syncTimeout and fail. The worker never posts these two; it posts the third, cmapi/check, as a
+-# commit status.
++# request wait until delivery.syncTimeout and fail. The worker reads this workflow alone, by its file name (ci.yml, or the name
++# in instance.git.ciWorkflow), and only its pull_request runs. The worker never posts these two; it posts the third,
++# cmapi/check, as a commit status.
+ # Actions are pinned by the commit of their release tag; the two CLIs by version and SHA-256, the ones cmapi's image pins.
+ name: ci
+ 

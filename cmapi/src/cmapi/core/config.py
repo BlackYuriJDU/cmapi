@@ -11,7 +11,8 @@ Each file is validated by its own module; this module adds the checks no single 
 - instance.yaml's identity.groupPath can name a group;
 - plugins.yaml, when the instance has one, names only plugins of this build, and its overrides for this instance name
   only served environments (core/plugins.py);
-- instance.yaml's git.url is a URL the Git layer may use, git.hostChecks is a boolean, git.username one line (#286);
+- instance.yaml's git.url is a URL the Git layer may use, git.hostChecks is a boolean, git.username one line (#286),
+  git.ciWorkflow a workflow's file name (#60);
 - instance.yaml's clusterTLS names only served environments, each with a boolean insecureSkipTLSVerify (core/clustertls.py, #434);
 - instance.yaml's directory maps each name to a list of environments, an http(s) url and an optional http(s) portalUrl, the
   shape environment_not_served reads on every refusal (#674);
@@ -26,6 +27,7 @@ kept when the new one fails, and cmapi_config_reload_failed{file} is set.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -218,6 +220,10 @@ def _git_problems(git: dict) -> list[str]:
     for key in ("hostChecks", "postStatus"):
         if not isinstance(git.get(key, False), bool):
             problems.append(f"instance.yaml: git.{key} is true or false")
+    workflow = git.get("ciWorkflow")
+    # One path segment of GET .../actions/workflows/{file}/runs: a path such as .github/workflows/ci.yml is another route.
+    if workflow is not None and (not isinstance(workflow, str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", workflow)):
+        problems.append("instance.yaml: git.ciWorkflow is a workflow's file name, such as ci.yml, with no folder")
     email = git.get("commitEmail")
     if email is not None and (not isinstance(email, str) or "@" not in email or any(c.isspace() or c in "<>" for c in email)):
         problems.append("instance.yaml: git.commitEmail is one address, such as the bot account's no-reply address")
