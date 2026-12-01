@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: cmapi
+Version: 0.2.0
+Summary: cmapi: one API and portal for namespaces across OpenShift clusters, with every write a pull request
+Requires-Python: >=3.12
+Requires-Dist: fastapi==0.162.2
+Requires-Dist: starlette==1.10.0
+Requires-Dist: uvicorn[standard]==0.32.1
+Requires-Dist: pydantic==2.14.2
+Requires-Dist: pydantic-settings==2.16.2
+Requires-Dist: sqlalchemy==2.1.8
+Requires-Dist: psycopg[binary]==3.3.8
+Requires-Dist: alembic==1.20.1
+Requires-Dist: httpx==0.28.1
+Requires-Dist: pyjwt[crypto]==2.15.1
+Requires-Dist: pyyaml==6.0.2
+Requires-Dist: google-re2==1.1.20251105
+Requires-Dist: prometheus-client==0.24.1
+Requires-Dist: structlog==26.1.0
+Provides-Extra: test
+Requires-Dist: pytest==9.2.0; extra == "test"
+Requires-Dist: jsonschema==4.26.0; extra == "test"
