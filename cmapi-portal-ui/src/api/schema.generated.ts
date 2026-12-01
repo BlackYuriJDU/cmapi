@@ -2698,7 +2698,7 @@ export interface components {
             state: "permanent" | "active" | "expiring" | "grace" | "pending_delete";
             /**
              * Team
-             * @description Team (`cmapi.net/team`)
+             * @description Team from the label named by metadata-keys.yaml `teamKey` (`cmapi.net/team` by default)
              * @example payments
              */
             team: string | null;
@@ -3459,7 +3459,7 @@ export interface components {
             onBehalfOf?: string | null;
             /**
              * Placementid
-             * @description The `placementId` of POST /api/v1/capacity:place: its hold becomes this request's own. The placement must be active and made for the path's cluster, its environment and the `cmapi.net/team` label sent here
+             * @description The `placementId` of POST /api/v1/capacity:place: its hold becomes this request's own. The placement must be active and made for the path's cluster, its environment and the team label named by metadata-keys.yaml `teamKey` (`cmapi.net/team` by default)
              * @example null
              */
             placementId?: string | null;
@@ -3725,7 +3725,7 @@ export interface components {
             sync: components["schemas"]["NamespaceSync"];
             /**
              * Team
-             * @description cmapi.net/team
+             * @description The team: the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default
              * @example payments
              */
             team: string | null;
@@ -4360,7 +4360,7 @@ export interface components {
             } | null;
             /**
              * Team
-             * @description The team the namespace is for: the create's `cmapi.net/team` label must be the same. Left out on an instance whose metadata keys have no team label; the cap of 3 active placements is then the caller's own
+             * @description The team the namespace is for: the create's team label (metadata-keys.yaml `teamKey`, `cmapi.net/team` by default) must be the same. Left out on an instance whose metadata keys have no team label; the cap of 3 active placements is then the caller's own
              * @example payments
              */
             team?: string | null;
@@ -11980,7 +11980,7 @@ export interface operations {
                 env?: string | null;
                 /** @description Only the namespaces on this cluster. */
                 clusterId?: string | null;
-                /** @description Only the namespaces of this team (`cmapi.net/team`). */
+                /** @description Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default). */
                 team?: string | null;
                 /** @description Only the namespaces in one state: `permanent`, `active`, `expiring`, `grace` or `pending_delete`, or `attention` for the three that need action (expiring, grace and pending_delete). Another value returns 422 `validation-failed`. */
                 state?: string | null;
@@ -14458,7 +14458,7 @@ export interface operations {
                 env?: string | null;
                 /** @description Only the namespaces on this cluster. */
                 clusterId?: string | null;
-                /** @description Only the namespaces of this team (`cmapi.net/team`). */
+                /** @description Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default). */
                 team?: string | null;
                 /** @description Only the namespaces of this tier (`cmapi.net/tier`). */
                 tier?: string | null;
@@ -14639,7 +14639,7 @@ export interface operations {
                 env?: string | null;
                 /** @description Only the namespaces on this cluster. */
                 clusterId?: string | null;
-                /** @description Only the namespaces of this team (`cmapi.net/team`). */
+                /** @description Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default). */
                 team?: string | null;
                 /** @description Only the namespaces of this tier (`cmapi.net/tier`). */
                 tier?: string | null;
