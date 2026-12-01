@@ -653,7 +653,8 @@ class GitMetadata(Api):
 class NamespaceView(ClusterScoped):
     name: str = Field(description="Namespace name", examples=["payments-dev"])
     env: str | None = Field(description="Environment label", examples=["dev"])
-    team: str | None = Field(description="cmapi.net/team", examples=["payments"])
+    team: str | None = Field(description="The team: the label that metadata-keys.yaml names in `teamKey`, "
+                                         "`cmapi.net/team` by default", examples=["payments"])
     tier: str | None = Field(description="cmapi.net/tier", examples=["small"])
     labels: dict[str, str] = Field(description="Labels", examples=[{"cmapi.net/team": "payments"}])
     annotations: dict[str, str] = Field(description="Annotations", examples=[{"cmapi.net/team-dl": "payments-team@ephico2real.com"}])
@@ -1229,8 +1230,9 @@ class PlacementConstraints(Api):
 
 class PlacementRequest(RequestBody):
     environment: str = Field(description="The environment of the new namespace: one this instance serves", examples=["dev"])
-    team: LabelValue | None = Field(default=None, description="The team the namespace is for: the create's `cmapi.net/team` "
-                                                              "label must be the same. Left out on an instance whose metadata "
+    team: LabelValue | None = Field(default=None, description="The team the namespace is for: the create's team label "
+                                                              "(metadata-keys.yaml `teamKey`, `cmapi.net/team` by default) "
+                                                              "must be the same. Left out on an instance whose metadata "
                                                               "keys have no team label; the cap of 3 active placements is then "
                                                               "the caller's own", examples=["payments"])
     tier: str = Field(default="small", description="A tier of GET /tiers, or custom", examples=["small"])

@@ -278,6 +278,8 @@ class QuotaChange:
     increase_pct: dict[str, float]               # per sizable key, negative for a decrease
     delta: dict[str, Decimal]                    # per sizable key, in base units
     below_used: list[str] = field(default_factory=list)   # keys whose new hard < what pods request now (quota used)
+    # Keys that the change lowers and whose use could not be read: counted as below, fail closed (#256)
+    unknown_lowered: list[str] = field(default_factory=list)
 
     @property
     def quota_increase_pct(self) -> float:      # the fact approval-rules.yaml thresholds read
@@ -286,7 +288,7 @@ class QuotaChange:
     def facts(self) -> dict[str, Any]:
         """The approval facts, named as approval-rules.yaml reads them."""
         return {"tierChange": self.tier_change, "quotaIncreasePct": self.quota_increase_pct,
-                "quotaBelowRequested": bool(self.below_used)}
+                "quotaBelowRequested": bool(self.below_used or self.unknown_lowered)}
 
 
 # --------------------------------------------------------------------------- catalog
@@ -713,14 +715,24 @@ class TierCatalog:
                 new_tier: str | None, new_hard: Mapping[str, str],
                 used: Mapping[str, str] | None = None) -> QuotaChange:
         """current_hard: what Git holds (#710). A tier that is None, or that the catalog no longer has, ranks below every tier,
-        and a key that a side does not hold is 0: a revert restores a folder as Git held it (Pipeline.restore_facts)."""
-        pct, delta, below = {}, {}, []
+        and a key that a side does not hold is 0: a revert restores a folder as Git held it (Pipeline.restore_facts).
+
+        used: what the namespace's pods request now, per sizable key (the live quota's status.used, Pipeline.quota_used);
+        None, or a key it does not hold, is a use that could not be read. A key whose new hard is below its use is
+        below_used: Kubernetes keeps the pods that run and refuses new ones ("Neither contention nor changes to quota will
+        affect already created resources", https://kubernetes.io/docs/concepts/policy/resource-quotas/). A key that the change
+        lowers and whose use is unknown is unknown_lowered, and counts as below: an approval fact that cannot be read must
+        not open the gate it guards (#256, fail closed). A key that the change does not lower cannot newly fall below."""
+        pct, delta, below, unknown = {}, {}, [], []
         for k in self.sizable:
             old, new = qty(current_hard.get(k, "0")), qty(new_hard.get(k, "0"))
             delta[k] = new - old
             pct[k] = float((new - old) / old * 100) if old else (100.0 if new else 0.0)
-            if used and k in used and new < qty(used[k]):
-                below.append(k)
+            if used is not None and k in used:
+                if new < qty(used[k]):
+                    below.append(k)
+            elif new < old:
+                unknown.append(k)
         cur_c = self.file.tiers.get(current_tier, TierDef(order=0)).custom
         new_c = self.file.tiers.get(new_tier, TierDef(order=0)).custom
         if cur_c and new_c:
@@ -735,7 +747,7 @@ class TierCatalog:
             o_old = self.file.tiers[current_tier].order if current_tier in self.file.tiers else floor
             o_new = self.file.tiers[new_tier].order if new_tier in self.file.tiers else floor
             change = "up" if o_new > o_old else "down" if o_new < o_old else "same"
-        return QuotaChange(tier_change=change, increase_pct=pct, delta=delta, below_used=below)
+        return QuotaChange(tier_change=change, increase_pct=pct, delta=delta, below_used=below, unknown_lowered=unknown)
 
     def is_outdated(self, env: str, tier: str, rendered_hash: str | None) -> bool:
         """True when the namespace's cmapi.net/tier-hash is not the catalog's current one."""

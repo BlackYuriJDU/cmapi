@@ -5449,7 +5449,7 @@
                 "type": "null"
               }
             ],
-            "description": "cmapi.net/team",
+            "description": "The team: the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default",
             "examples": [
               "payments"
             ],
@@ -6077,7 +6077,7 @@
                 "type": "null"
               }
             ],
-            "description": "The team the namespace is for: the create's `cmapi.net/team` label must be the same. Left out on an instance whose metadata keys have no team label; the cap of 3 active placements is then the caller's own",
+            "description": "The team the namespace is for: the create's team label (metadata-keys.yaml `teamKey`, `cmapi.net/team` by default) must be the same. Left out on an instance whose metadata keys have no team label; the cap of 3 active placements is then the caller's own",
             "examples": [
               "payments"
             ],
@@ -20260,7 +20260,7 @@
             }
           },
           {
-            "description": "Only the namespaces of this team (`cmapi.net/team`).",
+            "description": "Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default).",
             "in": "query",
             "name": "team",
             "required": false,
@@ -20273,7 +20273,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Only the namespaces of this team (`cmapi.net/team`).",
+              "description": "Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default).",
               "examples": [
                 "payments"
               ],
@@ -22905,7 +22905,7 @@
             }
           },
           {
-            "description": "Only the namespaces of this team (`cmapi.net/team`).",
+            "description": "Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default).",
             "in": "query",
             "name": "team",
             "required": false,
@@ -22918,7 +22918,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Only the namespaces of this team (`cmapi.net/team`).",
+              "description": "Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default).",
               "examples": [
                 "payments"
               ],
@@ -23378,7 +23378,7 @@
             }
           },
           {
-            "description": "Only the namespaces of this team (`cmapi.net/team`).",
+            "description": "Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default).",
             "in": "query",
             "name": "team",
             "required": false,
@@ -23391,7 +23391,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Only the namespaces of this team (`cmapi.net/team`).",
+              "description": "Only the namespaces of this team (the label that metadata-keys.yaml names in `teamKey`, `cmapi.net/team` by default).",
               "examples": [
                 "payments"
               ],
