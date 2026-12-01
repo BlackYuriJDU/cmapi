@@ -22,9 +22,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Mapping
 
-import yaml
-
 from cmapi.core.authz import DEFAULT_GROUP_PATH, group_path, permissions as builtin_permissions
+from cmapi.core.configfile import read_config
 from cmapi.core.errors import Problem
 from cmapi.core.expression import Expression
 from cmapi.core.identity.claims import Identity
@@ -114,7 +113,7 @@ class ApprovalRules:
 
     @classmethod
     def load(cls, path: str | Path, allowed_environments: set[str] | None = None) -> "ApprovalRules":
-        return cls(yaml.safe_load(Path(path).read_text()), allowed_environments)
+        return cls(read_config(path, "approval-rules.yaml"), allowed_environments)
 
     def tier_names(self) -> set[str]:
         return {t for p in self.policies for t in p.get("match", {}).get("tiers", [])}

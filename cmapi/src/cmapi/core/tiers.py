@@ -28,9 +28,9 @@ from decimal import ROUND_CEILING, Decimal, DecimalException, localcontext
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
 
-import yaml
 from pydantic import BaseModel, ConfigDict, StrictBool
 
+from cmapi.core.configfile import ConfigError, read_config
 from cmapi.core.errors import Problem
 
 # --------------------------------------------------------------------------- quantities
@@ -346,7 +346,11 @@ class TierCatalog:
 
     @classmethod
     def load(cls, path: str | Path, allowed_environments: set[str]) -> "TierCatalog":
-        return cls(yaml.safe_load(Path(path).read_text()), allowed_environments)
+        try:
+            raw = read_config(path, "tiers.yaml")
+        except ConfigError as exc:       # the catalog's own error, as each problem of its content is (#781)
+            raise CatalogError(exc.problems) from exc
+        return cls(raw, allowed_environments)
 
     # ---- build and validate everything once, so requests never meet a bad catalog
     def _effective_env(self, env: str, seen: tuple[str, ...] = ()) -> EnvDef:

@@ -83,7 +83,7 @@ def architecture():
         "<workdir>/<cluster>/<requestId>: one worktree per request,", "on branch cmapi/<cluster>/<requestId>, cut from origin/main",
         "one lock per process; .lock: one process per workdir"))
     out += box(256, 394, 488, 78, "remote", "PR adapter (thin): core/git/github.py, gitea.py", (
-        "open, state, merge pinned to a sha, comment, close, list", "no Checks API; host CI off by default (hostChecks)"))
+        "open, state, merge pinned to a sha, comment, close, list", "no Checks API; ci/* from Actions jobs (hostChecks, on)"))
     out += box(36, 512, 340, 94, "none", "Sweeper (worker.py, Worker.sweep)", (
         "between jobs, every 300 s; skips when the Git lock is held", "removes worktrees of requests that are not open",
         "worktree prune, gc --auto; above 80 %: fetch again"))

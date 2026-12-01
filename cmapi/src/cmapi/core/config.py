@@ -1,6 +1,8 @@
 """Loads one instance's configuration and checks the files against each other.
 
-Each file is validated by its own module; this module adds the checks no single file can make:
+Every file is read by core/configfile.py, so a key written twice in one mapping, or a text that is not YAML, stops the
+start with the file and the line (#781). Each file is validated by its own module; this module adds the checks no single
+file can make:
 
 - every environment a file names is one the instance serves (instance.yaml allowedEnvironments);
 - expiration.yaml never names prod;
@@ -11,7 +13,8 @@ Each file is validated by its own module; this module adds the checks no single 
 - instance.yaml's identity.groupPath can name a group;
 - plugins.yaml, when the instance has one, names only plugins of this build, and its overrides for this instance name
   only served environments (core/plugins.py);
-- instance.yaml's git.url is a URL the Git layer may use, git.hostChecks is a boolean, git.username one line (#286);
+- instance.yaml's git.url is a URL the Git layer may use, git.hostChecks is a boolean, git.username one line (#286),
+  git.ciWorkflow a workflow's file name (#60);
 - instance.yaml's clusterTLS names only served environments, each with a boolean insecureSkipTLSVerify (core/clustertls.py, #434);
 - instance.yaml's directory maps each name to a list of environments, an http(s) url and an optional http(s) portalUrl, the
   shape environment_not_served reads on every refusal (#674);
@@ -26,18 +29,18 @@ kept when the new one fails, and cmapi_config_reload_failed{file} is set.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
-
-import yaml
 
 from cmapi.core.adoption import AdoptionSettings
 from cmapi.core.approvals import ApprovalRules
 from cmapi.core.authz import DEFAULT_GROUP_PATH, RolePolicy, check_group_path
 from cmapi.core.cluster_tokens import TokenPolicy
 from cmapi.core.clustertls import ClusterTLSSettings
+from cmapi.core.configfile import ConfigError, parse_config, read_text
 from cmapi.core.errors import Problem
 from cmapi.core.giturl import GitConfigError, parse_remote
 from cmapi.core.http_settings import DEFAULT_MAX_REQUEST_BODY_BYTES, parse_http
@@ -47,12 +50,6 @@ from cmapi.core.policy import PolicySettings
 from cmapi.core.ratelimit import DEFAULTS as DEFAULT_RATE_LIMITS, Limit, parse_rate_limits
 from cmapi.core.tiers import CatalogError, TierCatalog
 from cmapi.plugins.expiration.rules import ExpirationRules
-
-
-class ConfigError(ValueError):
-    def __init__(self, problems: list[str]):
-        super().__init__("invalid instance configuration:\n  " + "\n  ".join(problems))
-        self.problems = problems
 
 
 @dataclass
@@ -90,21 +87,23 @@ def environment_not_served(cfg: InstanceConfig, env: str) -> Problem:
     return Problem.unprocessable("environment-not-served", f"{env} is not served by the {cfg.name} instance", **urls)
 
 
-def _read(path: Path) -> tuple[dict, str]:
-    text = path.read_text()
-    return yaml.safe_load(text) or {}, hashlib.sha256(text.encode()).hexdigest()[:16]
+def _read(path: Path, name: str) -> tuple[dict, str]:
+    """The content of one config file, and the hash of its text. A key written twice or a text that is not YAML is a
+    ConfigError naming `name` and the line (core/configfile.py, #781)."""
+    text = read_text(path, name)
+    return parse_config(text, name) or {}, hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def load_instance(config_dir: str | Path, metadata_keys: str | Path) -> InstanceConfig:
     d = Path(config_dir)
     problems: list[str] = []
-    inst, h_inst = _read(d / "instance.yaml")
+    inst, h_inst = _read(d / "instance.yaml", "instance.yaml")
     me = inst["instance"]
     allowed = set(me["allowedEnvironments"])
     hashes = {"instance.yaml": h_inst}
 
     def build(name: str, fn):
-        raw, h = _read(d / name)
+        raw, h = _read(d / name, name)
         hashes[name] = h
         try:
             return fn(raw)
@@ -123,7 +122,7 @@ def load_instance(config_dir: str | Path, metadata_keys: str | Path) -> Instance
     tiers = build("tiers.yaml", lambda r: TierCatalog(r, allowed))
     expiration = build("expiration.yaml", lambda r: ExpirationRules(r, allowed))
     roles = build("authz-roles.yaml", lambda r: RolePolicy(r, allowed))
-    mk_raw, mk_h = _read(Path(metadata_keys))
+    mk_raw, mk_h = _read(Path(metadata_keys), "metadata-keys.yaml")
     hashes["metadata-keys.yaml"] = mk_h
     try:
         metadata = MetadataKeys(mk_raw)
@@ -218,6 +217,10 @@ def _git_problems(git: dict) -> list[str]:
     for key in ("hostChecks", "postStatus"):
         if not isinstance(git.get(key, False), bool):
             problems.append(f"instance.yaml: git.{key} is true or false")
+    workflow = git.get("ciWorkflow")
+    # One path segment of GET .../actions/workflows/{file}/runs: a path such as .github/workflows/ci.yml is another route.
+    if workflow is not None and (not isinstance(workflow, str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", workflow)):
+        problems.append("instance.yaml: git.ciWorkflow is a workflow's file name, such as ci.yml, with no folder")
     email = git.get("commitEmail")
     if email is not None and (not isinstance(email, str) or "@" not in email or any(c.isspace() or c in "<>" for c in email)):
         problems.append("instance.yaml: git.commitEmail is one address, such as the bot account's no-reply address")

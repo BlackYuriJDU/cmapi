@@ -37,7 +37,8 @@ def make_provider(kind: str, api_url: str, repository: str, token: str, *, defau
                   workdir: Path | str | None = None, credentials_dir: Path | str = "/etc/cmapi/git-bot",
                   ssh_dir: Path | str | None = None, known_hosts_dir: Path | str | None = None,
                   ca_bundle: Path | str | None = None, username: str | None = None, commit_email: str | None = None,
-                  host_checks: bool = False, post_status: bool = False, size_limit: int = 1 << 30) -> HostGitProvider:
+                  host_checks: bool = True, post_status: bool = False, ci_workflow: str | None = None,
+                  size_limit: int = 1 << 30) -> HostGitProvider:
     """git_layer: the worker writes through the Git layer; the API process reads through the host API (F2)."""
     if kind not in PROVIDERS:
         raise ValueError(f"unknown git provider {kind}; one of {sorted(PROVIDERS)}")
@@ -48,7 +49,8 @@ def make_provider(kind: str, api_url: str, repository: str, token: str, *, defau
                                      credentials_dir=credentials_dir, ssh_dir=ssh_dir, known_hosts_dir=known_hosts_dir,
                                      ca_bundle=ca_bundle, username=username, commit_email=commit_email, size_limit=size_limit)
         return PROVIDERS[kind](api_url, repository, token, default_branch=default_branch, verify=verify, web_url=web_url,
-                               basic_auth=basic_auth, workspace=workspace, host_checks=host_checks, post_status=post_status)
+                               basic_auth=basic_auth, workspace=workspace, host_checks=host_checks, post_status=post_status,
+                               ci_workflow=ci_workflow)
     return PROVIDERS[kind](api_url, repository, token, default_branch=default_branch, verify=verify, web_url=web_url,
                            basic_auth=basic_auth)
 

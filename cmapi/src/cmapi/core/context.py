@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-import yaml
 
 from cmapi.capacity.usage import NoUsage, UsageSource, usage_source, usage_source_name
 from cmapi.capacity.verdicts import AnalysisSettings
@@ -19,6 +18,7 @@ from cmapi.core.clients.kube import KubeClient
 from cmapi.core.clients.nodes import NodeCache
 from cmapi.core.clients.policyreports import ReportCache
 from cmapi.core.config import InstanceConfig, load_instance
+from cmapi.core.configfile import read_config
 from cmapi.core.db import Database
 from cmapi.core.db.repo import DbKeyStore, SwitchRepo
 from cmapi.core.git import HostGitProvider, make_provider
@@ -88,7 +88,8 @@ class AppContext:
 
 
 def _yaml(path: Path) -> dict[str, Any]:
-    return (yaml.safe_load(path.read_text()) if path.exists() else None) or {}
+    """An optional config file: {} when it is absent or empty. A key written twice stops the start (core/configfile.py, #781)."""
+    return (read_config(path) if path.exists() else None) or {}
 
 
 def _http_for_directory(verify: str | bool):
@@ -160,8 +161,9 @@ def build_context(settings: Settings, *, start_registry: bool = True, import_sou
                         git_layer=settings.component == "worker", git_url=g.get("url"), workdir=settings.git_workdir,
                         credentials_dir=settings.git_credentials_dir, ssh_dir=settings.git_ssh_dir,
                         known_hosts_dir=settings.git_known_hosts_dir, ca_bundle=settings.git_ca_bundle or settings.ca_bundle,
-                        username=g.get("username"), commit_email=g.get("commitEmail"), host_checks=bool(g.get("hostChecks", False)),
-                        post_status=bool(g.get("postStatus", False)), size_limit=settings.git_workdir_limit_bytes)
+                        username=g.get("username"), commit_email=g.get("commitEmail"), host_checks=bool(g.get("hostChecks", True)),
+                        post_status=bool(g.get("postStatus", False)), ci_workflow=g.get("ciWorkflow"),
+                        size_limit=settings.git_workdir_limit_bytes)
     validator = CliValidator(settings.policies_dir, schema_location=os.environ.get("CMAPI_KUBECONFORM_SCHEMAS") or None,
                              kubernetes_version=os.environ.get("CMAPI_KUBERNETES_VERSION") or None,
                              policy=cfg.policy, environments=cfg.allowed_environments, bundle=bundle,
