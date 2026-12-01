@@ -69,7 +69,10 @@ class DeliveryConfig:
         d = raw.get("delivery") or {}
         s = raw.get("syncSignal") or {}
         argocd, flux = d.get("argocd") or {}, d.get("flux") or {}
-        return cls(mode=d.get("mode", "argocd"), poll_seconds=_seconds(s.get("pollInterval", "30s")),
+        poll_seconds = _seconds(s.get("pollInterval", "30s"))
+        if poll_seconds < 1:
+            raise ValueError("integrations.yaml: syncSignal.pollInterval must be at least one second")
+        return cls(mode=d.get("mode", "argocd"), poll_seconds=poll_seconds,
                    sync_timeout_seconds=_seconds(d.get("syncTimeout", "30m")),
                    argocd_namespace=argocd.get("namespace", "openshift-gitops"),
                    argocd_root_application=argocd.get("rootApplication", "cluster-configs-{clusterId}"),
