@@ -42,6 +42,9 @@ one row per item, capped per cluster." So:
   queued for later. `maxConcurrentSteps` (integrations.yaml, default 4) counts only the rows `Running` across every run: the
   jobs that are due or running now. docs/02: "separate from request jobs, so operations never starve them". A run of 500
   namespaces therefore never puts 500 due jobs ahead of the request jobs.
+  A Waiting row's poll, and the next attempt of a retry after its backoff, run without taking a slot (review of #774,
+  reviewer 1's finding 6, not taken): each is the row's one job, a fan-out's `parallelism` bounds how many rows of a run
+  wait, and a second job to admit each poll would double the jobs the cap is there to keep down.
 
 ## D3. The step's identity: delegation, not impersonation
 
@@ -53,9 +56,24 @@ from B", where impersonation makes A "indistinguishable from B in that context".
 - The step acts as `svc-cmapi-workflows` (`StepContext.actor`), a service identity of its own, holding the roles of the token
   that started the run (stored in `operations.started_by`). A step can do no more than its starter could, in the environments
   where the starter could (a confused deputy is not possible), and a plan checks `namespaces:write` against those roles.
-- Each request it opens has the starter as its requester and the step's client as the sender (`StepContext.requester`):
-  `requester_username` and `requester_sub` are the starter's, `requester_kind` is `service`, `requester_client` and
-  `requester.submittedByClient` are `svc-cmapi-workflows`, and `automated` is true.
+- Each request it opens has the starter as its requester and the step's client as the sender
+  (`Pipeline.plan_namespace(starter, ..., submitted_by=actor)`): `requester_username` and `requester_sub` are the starter's,
+  `requester_kind` is `service`, `requester_client` and `requester.submittedByClient` are `svc-cmapi-workflows`, and
+  `automated` is true.
+- The plan checks the starter as it checks the starter's own request (review of #774): the permission, and the identity
+  rules of `resolve_requester` (a token with no `employee_id` where the instance requires one is 422 `identity-incomplete`,
+  and the step's row is Failed with it).
+- The approval rules decide the request twice (`ApprovalRules.decide`, review of #774): as sent (`automated` true,
+  `requesterClient` `svc-cmapi-workflows`, the operation's `reason`), and as the starter's own request (the plan's
+  `starterApprovalFacts`: the starter's `automated` and client, and no `reason`). The request must satisfy both: where both
+  need approvers, every slot of each, with the larger count in a group both name. So an operation never gets an approval
+  that the starter's own request would not get. An auto-approval policy that names `svc-cmapi-workflows` in
+  `requester.clients`, or the operation's reason in `match.reason`, cannot approve alone what the starter's request needs a
+  person for. A rule that reads the sender can still add approvers to an operation's requests. This is the delegation of
+  RFC 8693, section 1.1: "while B may have delegated some of its rights to A, any actions taken are being taken by A
+  representing B" (fetched 2026-12-01); the rights are B's, the starter's, and no more.
+- The plan of an operation's change carries the `missing_required_key` warning of a namespace that lacks a required key,
+  as the starter's own PATCH does, so the warning guard of auto-approval holds for both (`Pipeline._plan_namespace`).
 - The approval ledger refuses the requester's subject as an approver, so the starter cannot approve the requests of the run
   where the environment forbids self-approval. docs/01, "Approval of record": the approver is "not the person who started the
   operation". Where an environment allows self-approval (rnd and dev in the examples), the same rule as for a person's own
@@ -183,6 +201,10 @@ MAY be used in conjunction with an idempotency key". The start requires the head
 fingerprint of the template and the parameters: the same caller, key and body get the run it started for as long as the run is
 kept; the same key with another body is 409 `idempotency-replay`. The header's description in the API says so.
 
+A replay is a read of the run, so it is checked as `GET /api/v1/operations/{id}` is (D9): `operations:run`, and the
+template's own permissions, where the stored run acts, before the run or its ID is returned (review of #774). The key is
+read under the engine's lock, so two starts with one key at the same moment start one run and both answer with it.
+
 ## D14. Smaller choices
 
 - Operation IDs are `op-YYYYMMDD-<8 hex>`, random like a placement's ID, so a start takes no day lock.
@@ -193,6 +215,13 @@ kept; the same key with another body is 409 `idempotency-replay`. The header's d
   namespace with no ResourceQuota that cmapi rendered (an adopted one) is not selected.
 - "a decrease below current use is skipped": the live quota's `status.used` against the plan's new hard values, through
   `TierCatalog.compare`'s `below_used`.
+- A step about a cluster runs only while the cluster is in the environments recorded at the start (`operations.environments`,
+  D9); a cluster that clusters.yaml moved to another environment since fails the step, so a report is never read under an
+  environment's grant that no longer covers its cluster (review of #774).
+- A step's Idempotency-Key is `<operation>/<step>/<item>` when that fits the 100 characters of
+  `change_requests.idempotency_key`, and `op-step:` with its SHA-256 otherwise (a cluster ID and a namespace are up to 63
+  characters each).
+- The report lists the steps in the template's order, then the items by name.
 - The requests a run opens do not take tokens from the team's rate-limit bucket (`team_request`, #689), which counts the writes
   of callers of the API. A run is bounded by its own caps instead: `batchSize` and `maxOpenPerCluster` (D10).
 - The locks, in one order everywhere: a step's job locks its own row, then the engine's advisory lock, then the runs' rows; a

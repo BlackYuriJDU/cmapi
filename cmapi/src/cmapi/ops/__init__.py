@@ -127,9 +127,9 @@ def rerender_namespace(sc: StepContext) -> StepResult:
     files, _ = ctx.pipeline.read_folder(cid, ns)
     from cmapi.core.pipeline import folder_etag
     try:
-        plan = ctx.pipeline.plan_namespace(sc.actor, cid, {"namespace": ns}, action="update",
+        plan = ctx.pipeline.plan_namespace(sc.starter, cid, {"namespace": ns}, action="update",
                                            if_match=f'"{folder_etag(files)}"', reason=RERENDER_REASON,
-                                           requester=sc.requester)
+                                           submitted_by=sc.actor)
     except Problem as exc:
         if exc.code == "no-change":
             return StepResult.skipped("Git already holds it rendered from the current catalog", outcome="current")

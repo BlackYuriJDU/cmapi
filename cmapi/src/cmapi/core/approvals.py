@@ -17,7 +17,7 @@ is expressible. The ledger fills slots one approver at a time and enforces eligi
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Mapping
@@ -168,6 +168,27 @@ class ApprovalRules:
     # ---- decide
     def decide(self, facts: Mapping[str, Any], *, paused: bool = False,
                team_auto_today: int = 0) -> Requirement:
+        """The approvals a request needs. A delegated request (an operation's step: sent by svc-cmapi-workflows for the
+        person who started the run) is decided twice: as sent, and as the starter's own request (`starterApprovalFacts`
+        replace the facts about the sender). It must satisfy both, so delegation never lowers what the starter's own request
+        needs (RFC 8693, section 1.1: the delegate acts with rights the starter delegated, no more), and a rule about the
+        workflow client or about automated requests still adds its approvers."""
+        req = self._requirement(facts, paused, team_auto_today)
+        if "starterApprovalFacts" not in facts:
+            return req
+        direct = self._requirement({**facts, **facts["starterApprovalFacts"]}, paused, team_auto_today)
+        if direct.approved_at_plan:
+            return req                    # the starter's own request needs nobody: what the sender's needs is the answer
+        if req.approved_at_plan:
+            return replace(direct, reasons=(*direct.reasons, "delegated change requires the starter's approvals"))
+        # Both need approvers: every slot of each. In a group that both name, the larger count covers both.
+        slots = {slot.group: slot for slot in req.slots}
+        for slot in direct.slots:
+            if slot.group not in slots or slot.count > slots[slot.group].count:
+                slots[slot.group] = slot
+        return replace(direct, slots=tuple(slots.values()), reasons=tuple(dict.fromkeys((*direct.reasons, *req.reasons))))
+
+    def _requirement(self, facts: Mapping[str, Any], paused: bool, team_auto_today: int) -> Requirement:
         env = facts["environment"]
         if env not in self.environments:     # Pipeline._decide refuses first, with the serving instance's URLs (#671)
             raise Problem.unprocessable("environment-not-served", f"No approval rules for {env}")

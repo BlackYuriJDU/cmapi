@@ -211,7 +211,7 @@ def _get(s: Any, operation_id: str, *, lock: bool = False) -> OperationRow:
               problems=["operation-template-unknown", "validation-failed", "environment-forbidden", "environment-not-served",
                         "cluster-not-found", "policy-violation", "idempotency-key-required",
                         "idempotency-replay", "operations-engine-unavailable"])
-def start(body: OperationStart, key: str = Depends(start_key), who: Identity = Depends(require(PERMISSION)),
+def start(body: OperationStart, who: Identity = Depends(require(PERMISSION)), key: str = Depends(start_key),
           c: AppContext = Depends(ctx)) -> dict:
     """Starts a run of a template on the engine that integrations.yaml names. The answer comes before any step runs; read
     `GET /api/v1/operations/{id}` for its progress. A step that changes a namespace opens an ordinary request, which the
@@ -220,22 +220,30 @@ def start(body: OperationStart, key: str = Depends(start_key), who: Identity = D
     from cmapi.ops import START_CHECKS
 
     c.operations.check_available()
-    template = c.operations.template(body.template)
-    params = template.validate(body.parameters)
-    environments = _environments(c, template, params)
-    for permission in (PERMISSION, *template.permissions):
-        _require(c, who, permission, environments)
-    if template.name in START_CHECKS:
-        START_CHECKS[template.name](c, params)
     sent = fingerprint({"template": body.template, "parameters": body.parameters})
     with c.db.session() as s:
+        # The engine's lock before the key is read: of two starts with one key at the same moment, the second waits here and
+        # then finds the first one's run. Without it both miss the key, and the second insert breaks uq_op_idempotency (500).
+        lock_engine(s)
         held = s.scalars(select(OperationRow).where(OperationRow.started_by_sub == who.sub,
                                                     OperationRow.idempotency_key == key)).first()
         if held is not None:
+            # A replay is a read of the run it started: checked where that run acts, as GET is, before the run or its ID
+            # is returned. The caller's grant may be narrower now than when it started the run (design.md, D13).
+            _require(c, who, PERMISSION, held.environments)
             if held.idempotency_fingerprint != sent:
                 raise Problem.conflict("idempotency-replay", "Idempotency-Key was used for a different operation",
                                        operationId=held.operation_id)
+            for permission in c.operations.template(held.template).permissions:
+                _require(c, who, permission, held.environments)
             return _full(c, s, held)
+        template = c.operations.template(body.template)
+        params = template.validate(body.parameters)
+        environments = _environments(c, template, params)
+        for permission in (PERMISSION, *template.permissions):
+            _require(c, who, permission, environments)
+        if template.name in START_CHECKS:
+            START_CHECKS[template.name](c, params)
         op_id = new_operation_id()
         row = OperationRow(operation_id=op_id, template=template.name, parameters=params, engine=c.operations.engine.name,
                            run_name=op_id, phase="Pending", environments=environments, started_by_sub=who.sub,

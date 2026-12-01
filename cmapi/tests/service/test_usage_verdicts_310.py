@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 import conftest                                                           # noqa: E402
 from cmapi.capacity.sweep import VerdictRepo, run_sweep                     # noqa: E402
 from cmapi.capacity.usage import EXPECTED_STEPS, PromUsage                # noqa: E402
-from cmapi.core.db import Database                                         # noqa: E402
+from cmapi.core.db import Database, REQUIRED_REVISION                      # noqa: E402
 from cmapi.core.db.models import AnalysisSweepRow, NamespaceVerdictRow    # noqa: E402
 from cmapi.core.db.repo import JobRepo                                    # noqa: E402
 from test_flow import NS, OLA, auth, run_jobs                             # noqa: E402
@@ -323,7 +323,6 @@ def test_a_database_at_0009_is_behind_this_code(monkeypatch):
     db = Database(conftest.DB_URL)
     monkeypatch.setattr(db, "schema_version", lambda: "0009")
     try:
-        # Since #21 the code needs 0012 (capacity_snapshots, placement holds); a 0009 schema is still behind, now by three.
-        assert db.schema_status() == "behind: at 0009, needs 0012"
+        assert db.schema_status() == f"behind: at 0009, needs {REQUIRED_REVISION}"
     finally:
         db.engine.dispose()

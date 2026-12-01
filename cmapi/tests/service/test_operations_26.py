@@ -490,3 +490,34 @@ def test_0013_roundtrip_and_its_constraints(empty_schema):  # noqa: F811
         assert conn.execute("SELECT to_regclass('capacity_snapshots')").fetchone() != (None,)
         run("head")
         assert conn.execute("SELECT count(*) FROM operations").fetchone() == (0,)
+
+
+def test_cancel_during_step_suppresses_its_successor(world, monkeypatch):
+    """Two DB sessions. Cancel commits while the worker holds the step row and has already read the run."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from cmapi.core.operations import StepResult
+    from cmapi.ops import STEPS
+
+    client, ctx, _, _, _, keys = world
+    op_id = start(world, "rebuild-verify", {"cluster-id": "CRC"}).json()["operationId"]
+    entered, resume = Event(), Event()
+
+    def hold_first_step(sc):
+        entered.set()
+        assert resume.wait(10)
+        return StepResult.done(items=[])
+
+    monkeypatch.setitem(STEPS, ("rebuild-verify", "list-folders"), hold_first_step)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(run_jobs, ctx, 1)
+        try:
+            assert entered.wait(10)
+            cancelled = client.post(f"{URL}/{op_id}:cancel", headers=auth(keys, "opal", **OPAL))
+            assert cancelled.status_code == 200, cancelled.text
+        finally:
+            resume.set()
+        assert worker.result(timeout=10) == ["operation_step"]
+    view = get(world, op_id)
+    assert view["phase"] == "Stopped" and [row["step"] for row in view["steps"]] == ["list-folders"]

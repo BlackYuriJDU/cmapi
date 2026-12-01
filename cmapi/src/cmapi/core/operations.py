@@ -24,7 +24,7 @@ The four rules of docs/02 that hold on every engine, and where each holds here:
 - Runs start only through cmapi, which records an operations row: `Operations.start`, from POST /api/v1/operations.
 - No pause nodes: a step that needs approval opens a request and polls it (StepResult.wait).
 - Steps act as svc-cmapi-workflows, and every request they open records that client and the person who started the run
-  (`StepContext.actor`, `StepContext.requester`).
+  (`StepContext.actor`, `StepContext.starter`; `Pipeline.plan_namespace(starter, ..., submitted_by=actor)`).
 
 The design decisions, with their sources: docs/reviews/2026-12-01-issue-26-operations/design.md.
 """
@@ -45,7 +45,6 @@ from sqlalchemy.orm import Session
 from cmapi.core.db.models import JobRow, OperationRow, OperationStepRow
 from cmapi.core.db.repo import JobRepo, utcnow
 from cmapi.core.errors import Problem
-from cmapi.core.identity.checks import Requester
 from cmapi.core.identity.claims import Identity
 from cmapi.core.observability import OPERATION_RUNS, log
 
@@ -365,8 +364,11 @@ def advance(s: Session, engine: BuiltinEngine) -> None:
     rows within the caps, and end a run that has nothing left in flight."""
     lock_engine(s)
     s.flush()
+    # populate_existing: a step's job loaded its run before the step ran, and a cancel may have committed since. Without it
+    # the ORM keeps the row it holds, and this pass would start the next step, or end the run Succeeded, of a cancelled run.
     runs = list(s.scalars(select(OperationRow).where(OperationRow.finished_at.is_(None))
-                          .order_by(OperationRow.started_at, OperationRow.operation_id).with_for_update()))
+                          .order_by(OperationRow.started_at, OperationRow.operation_id).with_for_update()
+                          .execution_options(populate_existing=True)))
     for op in runs:
         template = engine.templates.get(op.template)
         if template is None:
@@ -482,13 +484,14 @@ def _end_if_done(s: Session, op: OperationRow, template: OperationTemplate) -> N
         phase = "Failed"           # a step failed, so the steps after it never ran
     else:
         phase = "Succeeded"
-    _finish(s, op, phase, None)
+    _finish(s, op, phase, None, template)
 
 
-def _finish(s: Session, op: OperationRow, phase: str, error: str | None) -> None:
+def _finish(s: Session, op: OperationRow, phase: str, error: str | None,
+            template: OperationTemplate | None = None) -> None:
     now = utcnow()
     op.phase, op.finished_at, op.updated_at = phase, now, now
-    op.report = build_report(op, _rows(s, op.operation_id), error)
+    op.report = build_report(_rows(s, op.operation_id), error, template)
     log.info("operation_finished", operation_id=op.operation_id, template=op.template, phase=phase)
     OPERATION_RUNS.labels(op.template, op.engine, phase).inc()
 
@@ -505,10 +508,11 @@ def _final(row: OperationStepRow, phase: str, *, note: str | None = None, error:
         row.last_error = error[:2000]
 
 
-def build_report(op: OperationRow, rows: list[OperationStepRow], error: str | None) -> dict[str, Any]:
+def build_report(rows: list[OperationStepRow], error: str | None, template: OperationTemplate | None) -> dict[str, Any]:
     """What the run did, by step: how many rows ended in each phase, and each item that did not succeed with why."""
     steps: dict[str, dict[str, Any]] = {}
-    for r in sorted(rows, key=lambda r: (r.started_at or op.started_at, r.step, r.item)):
+    order = {step.name: i for i, step in enumerate(template.steps)} if template else {}
+    for r in sorted(rows, key=lambda r: (order.get(r.step, len(order)), r.step, r.item)):
         st = steps.setdefault(r.step, {"step": r.step, "phases": {}, "items": []})
         st["phases"][r.phase] = st["phases"].get(r.phase, 0) + 1
         # An item that did not succeed, and one that succeeded with something to read (rebuild-verify's drift).
@@ -604,15 +608,14 @@ class StepContext:
                         roles=st.roles)
 
     @property
-    def requester(self) -> Requester:
-        """The person who started the run, sent by svc-cmapi-workflows: both are recorded (docs/02, rule 4), and the ledger
-        refuses the starter as an approver (docs/01, "Approval of record")."""
-        return Requester(person=self.starter, caller=self.actor, automated=True)
-
-    @property
     def key(self) -> str:
         """The Idempotency-Key of the request this row opens: one per row, so a step that runs again finds its request."""
-        return f"{self.operation.operation_id}/{self.row.step}/{self.row.item}"
+        raw = f"{self.operation.operation_id}/{self.row.step}/{self.row.item}"
+        # change_requests.idempotency_key holds 100 characters, and a cluster ID and a namespace are up to 63 each. A key that
+        # fits stays readable; a longer one is its hash, which is as stable and as distinct.
+        if len(raw) <= 100:
+            return raw
+        return "op-step:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
 def starter_identity(record: Mapping[str, Any]) -> Identity:
@@ -657,6 +660,14 @@ def run_step(ctx: Any, s: Session, job: JobRow) -> None:
     job_transaction = s.get_transaction()
     try:
         with s.begin_nested():                          # a step that raises leaves nothing it wrote
+            # The run acts, and is read, where its start was authorized (operations.environments; design.md, D9). A cluster
+            # that clusters.yaml moved to another environment since is refused: its report would be read under the old one.
+            cluster = row.cluster_id or op.parameters.get("cluster-id")
+            if cluster and op.environments is not None:
+                current = ctx.registry.clusters.get(cluster)
+                if current is None or current.environment not in op.environments:
+                    raise StepRefused(f"{cluster} is not in the environments this run was started for "
+                                      f"({', '.join(op.environments)}): start it again")
             if step.not_built:
                 raise StepRefused(f"{row.step} is not built yet ({step.not_built}); the steps before it ran")
             result = STEPS[(template.name, row.step)](sc)
