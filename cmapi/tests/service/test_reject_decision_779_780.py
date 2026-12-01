@@ -152,14 +152,14 @@ def _approvals(c):
 
 
 def test_0014_reads_each_earlier_row_as_an_approval_and_its_downgrade_refuses_while_a_rejection_is_stored(empty_schema):
-    _run(empty_schema, "0012")
+    _run(empty_schema, "0013")
     with psycopg.connect(empty_schema, autocommit=True) as c:
         _insert(c, "req-1", requester_sub="sub-ola", key=None)
-        _approval(c, "req-1", "sub-amy")                    # written by a 0012 pod: no decision column yet
+        _approval(c, "req-1", "sub-amy")                    # written by a 0013 pod: no decision column yet
     _run(empty_schema, "0014")
     with psycopg.connect(empty_schema, autocommit=True) as c:
         assert _approvals(c) == [("req-1", "sub-amy", "approve")]
-        _approval(c, "req-1", "sub-old")                    # an insert that names no decision, as a 0012 pod's, still approves
+        _approval(c, "req-1", "sub-old")                    # an insert that names no decision, as a 0013 pod's, still approves
         assert _approvals(c)[-1] == ("req-1", "sub-old", "approve")
         try:
             _approval(c, "req-1", "sub-bad", decision="abstain")
@@ -169,26 +169,26 @@ def test_0014_reads_each_earlier_row_as_an_approval_and_its_downgrade_refuses_wh
         _insert(c, "req-2", requester_sub="sub-ola", key=None)
         _approval(c, "req-2", "sub-bob", decision="reject")
         stored = _approvals(c)
-    out = _refused(empty_schema, "0012", "--downgrade")
+    out = _refused(empty_schema, "0013", "--downgrade")
     assert "0014 downgrade refused, nothing changed" in out, out[-800:]
     with psycopg.connect(empty_schema, autocommit=True) as c:
         assert _approvals(c) == stored
         assert c.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0014"
         c.execute("DELETE FROM approvals WHERE decision = 'reject'")   # the operator's own choice, named in the refusal
-    _run(empty_schema, "0012", "--downgrade")
+    _run(empty_schema, "0013", "--downgrade")
     with psycopg.connect(empty_schema, autocommit=True) as c:
         assert c.execute("SELECT request_id, approver_sub FROM approvals ORDER BY id").fetchall() == \
             [("req-1", "sub-amy"), ("req-1", "sub-old")]
     _run(empty_schema, "head")
 
 
-def test_a_database_at_0012_is_behind_this_code(monkeypatch):
+def test_a_database_at_0013_is_behind_this_code(monkeypatch):
     """:reject writes approvals.decision, so /readyz waits until the migrate initContainer has run 0014. Before: REQUIRED_REVISION
-    was 0012, and a 0012 schema read ok."""
+    was 0013, and a 0013 schema read ok."""
     db = Database(conftest.DB_URL)
-    monkeypatch.setattr(db, "schema_version", lambda: "0012")
+    monkeypatch.setattr(db, "schema_version", lambda: "0013")
     try:
-        assert db.schema_status() == "behind: at 0012, needs 0014"
+        assert db.schema_status() == "behind: at 0013, needs 0014"
     finally:
         db.engine.dispose()
 

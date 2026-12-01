@@ -157,7 +157,7 @@ Reads return the live object now; writes return a ChangeRequest at once (202) an
 | environment-forbidden | 403 | A role grants the permission, but only in other environments (environments in authz-roles.yaml) |
 | forbidden | 403 | No Keycloak role the caller holds grants the route's permission |
 | idp-unavailable | 503 | Keycloak signing keys unreachable and no cached key matches; Retry-After set |
-| operations-engine-unavailable | 503 | The configured operations engine (Argo Workflows or Tekton) is unreachable; the request path is unaffected |
+| operations-engine-unavailable | 503 | The configured operations engine (Argo Workflows or Tekton) is unreachable; the request path is unaffected. Built (#26): this build has no Argo Workflows or Tekton adapter, so an instance whose integrations.yaml names one answers it to every `POST /api/v1/operations`, and the reads still answer |
 | cluster-not-writable | 422 | The cluster is imported but has no clusters.yaml policy entry yet; reads work |
 | plugin-disabled | 422 | plugins.yaml disables the plugin in the cluster's environment on this instance; the body carries plugin and environment, and reads work |
 | environment-not-served | 422 | The environment is not in this instance's allowedEnvironments; the body carries instanceUrl and portalUrl of the instance that serves it |
@@ -736,7 +736,7 @@ Both hub identities retain the import-reader grant. Its `get` permits reading on
 
 Each instance imports only its own clusters. The baseline writes a cluster's Secret to the hub of the instance whose allowedEnvironments include that cluster's environment. Built: a clusters.yaml entry whose environment the instance does not serve stops the start (`load_policies`, `core/registry.py`). Import Secrets do not declare an environment; the environment comes from clusters.yaml. There is no cluster status `environment-not-served`: configuration outside the served environments is rejected before imports are checked. An imported cluster with no clusters.yaml entry can connect and is read-only. **Connection comes from the import; policy comes from the configuration.** The import Secret carries only connection fields: apiUrl, token, caData, tlsServerName and insecure. The cluster's entry in clusters.yaml carries only policy fields: clusterTokens, environment, gitopsPath, writes, delivery, labels, simulatedCapacity, syncSignal, thanosUrl, metadata and placement (docs/18, "`clusters.yaml` and `capacity.yaml`"). Built (#264): `gitopsPath` takes only `clusters/<clusterId>` (another folder is #766), `syncSignal` only `poll` (`notify` is #767), and `metadata` only empty (#768); another value, an unknown key and a file of another shape stop the start with a ConfigError that names each problem. On CRC and kind, clusters.yaml is in the ConfigMap `cmapi-config` (`deploy/manifests/environments/crc/20-config.yaml`), not in the cluster-configs repository. Because the two sources hold different fields, neither can override the other.
 
-An imported cluster with no clusters.yaml entry is read-only: reads work, and writes return 422 cluster-not-writable (`ClusterRegistry.writable`). The same refusal comes from `writes: false`. Not built: the cluster-onboard operation that adds the entry through a PR (no built code runs an operation engine, docs/18, `integrations.yaml`), and the read of the Thanos URL from the thanos-querier Route. Capacity comes from the watch of each cluster and from `simulatedCapacity` (docs/18, `capacity.yaml`). Today an operator adds the entry to clusters.yaml and the pods start again (docs/13, "A second cluster: kind").
+An imported cluster with no clusters.yaml entry is read-only: reads work, and writes return 422 cluster-not-writable (`ClusterRegistry.writable`). The same refusal comes from `writes: false`. Not built: the step of the cluster-onboard operation that adds the entry through a PR (propose-registry, #761; the operation itself is built, #26, and stops there for a cluster that clusters.yaml does not name), and the read of the Thanos URL from the thanos-querier Route. Capacity comes from the watch of each cluster and from `simulatedCapacity` (docs/18, `capacity.yaml`). Today an operator adds the entry to clusters.yaml and the pods start again (docs/13, "A second cluster: kind").
 
 **Cluster metadata.** *Built on main: only `labels`. cmapi reads `labels` from the entry (`ClusterPolicy.labels`), shows them in `GET /api/v1/clusters`, and matches `match.clusterSelector.matchLabels` of an auto-approval policy against them (`core/approvals.py`). `placement` is read by placement (#21). A non-empty `metadata` stops the start, since nothing reads it (#264, #768). Not built: the validation below, the zone check against the nodes, `matchExpressions`, the `labelSelector` query of `GET /api/v1/clusters`, and the region and zone in metrics and in capacity snapshots.* Each clusters.yaml entry can classify its cluster with a region, its availability zones, a few standard fields and free-form labels. cmapi turns these into a label set per cluster. Selectors over that set let approval rules, auto-approval, placement, integrations and operations pick clusters by what they are instead of listing IDs.
 
@@ -822,7 +822,7 @@ Refused, as `invalid-secret` before any client is built, so the token is never s
 
 `POST /api/v1/clusters/{id}:probe` requires `operations:run` in the cluster's environment. An import without a configured environment requires an unrestricted grant. The probe tests only this cluster's credential from the last successful discovery. It reads `GET /version`, then `GET /apis/user.openshift.io/v1/users/~` (with the relist's non-persistent SelfSubjectReview fallback), then lists namespaces to check the reader's grant, and, when the instance reads usage, reviews the reader's grants for Thanos as the relist does. It writes no hub or cluster resources. It shares the relist lock and publishes the same diagnostics, transition events and cache decisions. A healthy cache with the same fingerprint stays in use. Failure drops the cache, and recovery or a changed fingerprint installs a fresh one. The response is the cluster view, including for a known cluster without an import. An unknown ID or one outside the caller’s grant returns 404 `cluster-not-found`. Built (#456): a check of an import Secret logs `cluster_import` once when its status or redacted findings change (`ClusterRegistry._set`, `cmapi/src/cmapi/core/registry.py`). A new or different problem is a warning; recovery to `connected` is info, with empty findings. The first healthy import emits no recovery event. Each event has `cluster_id`, `status`, `previous` (the previous status) and `findings`. Relists with the same status and redacted findings emit no further event. Findings are redacted before comparison, storage and logging (#420); the status metric is still updated on every check. A cluster that loses its Secret becomes `not-imported` and logs one warning with the previous status and the finding `no import Secret`; repeated relists without the Secret stay silent (`ClusterRegistry._refresh`). Concurrent refresh passes are serialized, including their events and retirement. The fields phase, outcome and action are not built.
 
-**Onboarding becomes shorter.** The bootstrap and store-credential steps leave cluster-onboard; the baseline does that work. What remains, as designed (**not built**: `examples/config/operations/cluster-onboard.yaml` is an example and no code runs it; today steps 1 and 3 are manual):
+**Onboarding becomes shorter.** The bootstrap and store-credential steps leave cluster-onboard; the baseline does that work. What remains, as designed. *Built (#26) on the built-in engine (`cmapi/src/cmapi/ops/templates/cluster-onboard.yaml`): step 1, and step 2's check of the import (connected, no finding, with the reader's Thanos grants, #724). Not built: step 2's retention and root Application checks (#763), step 3 (`POST /api/v1/admin/clusters:propose`, #761; a cluster that clusters.yaml names skips it and step 4), and step 5 (#765), which refuses with its issue. Today step 3 is manual.*
 
 1. wait-import: the import Secret appears and the cluster connects.
 2. preflight: the Thanos Route answers, retention is at least 15 days, and the root Application exists and is Synced.
@@ -1391,7 +1391,7 @@ The Kyverno bundle is rendered from the same catalog (#212, "Policy in one place
 | GET /api/v1/tiers?environment= | Every offered tier per environment the instance serves (or one), resolved, with hash, plus the custom bounds and the sizable keys. ETag: the catalog hash | Any authenticated caller (namespaces:read) |
 | GET /api/v1/tiers/{tier}?environment= | One resolved tier | Same |
 | GET /api/v1/tiers/{tier}/namespaces?environment=&state=current\|outdated&limit=&cursor= | Namespaces on that tier with their rendered and current hash, on the shared paging contract | Scoped like GET /api/v1/quotas |
-| POST /api/v1/operations with template tiers-rerender | An operation that re-renders outdated namespaces | operations:run (cmapi-operator) |
+| POST /api/v1/operations with template tiers-rerender | An operation that re-renders outdated namespaces. Built (#26) | operations:run (cmapi-operator) |
 
 Writes keep their shape: POST .../namespaces takes tier and, for custom only, quota and limitRange; PATCH .../namespaces/{ns} with {"tier": "large"} changes tier, and on a custom namespace it merges quota and limitRange over the values in Git; PATCH or PUT .../quota takes the sizable keys only. Refusals are 422 policy-violation with errors\[\].code: tier-unknown, tier-not-offered, quota-with-named-tier (quota sent with small, medium or large), quota-key-not-sizable (a quota key that is not sizable and not overridable), custom-quota-required (a sizable key missing), custom-out-of-bounds (each offending key with its min, max and step), limits-with-named-tier, limit-key-not-overridable, limit-order-invalid and limit-exceeds-quota.
 
@@ -1410,7 +1410,7 @@ Writes keep their shape: POST .../namespaces takes tier and, for custom only, qu
               "step": {"requests.cpu": "1", "requests.memory": "1Gi", "pods": "10"}}}}}
 ```
 
-**Changing a tier.** A PR to tiers.yaml (approver-platform in CODEOWNERS) changes no namespace by itself; after the rollout, namespaces whose cmapi.net/tier-hash differs show as tier-outdated. An operator then runs the tiers-rerender operation with tier, environments, an optional clusterSelector, batchSize (default 20) and maxOpenPerCluster (default 5). It opens one ordinary update request per outdated namespace: the plan diff shows old and new values, increases go through the capacity check and reserve the delta, a decrease below current use is skipped and listed in the operation report, and the approval rules apply as for any quota change. Namespaces on custom keep their sizable values and their approved beyond-tier values; only the rest of their catalog part re-renders. Any other change of a tier-outdated namespace, a change of a label for example, renders its tier again too, and is sized the same way: every plan takes the old values from the quota that Git holds, never from the catalog, so the capacity delta, quotaIncreasePct and networkExposure count what the catalog added since (#710; the record is docs/reviews/2026-11-26-issue-710/README.md).
+**Changing a tier.** A PR to tiers.yaml (approver-platform in CODEOWNERS) changes no namespace by itself; after the rollout, namespaces whose cmapi.net/tier-hash differs show as tier-outdated. An operator then runs the tiers-rerender operation with tier, environments, an optional clusterSelector, batchSize (default 20) and maxOpenPerCluster (default 5). It opens one ordinary update request per outdated namespace: the plan diff shows old and new values, increases go through the capacity check and reserve the delta, a decrease below current use is skipped and listed in the operation report, and the approval rules apply as for any quota change. Namespaces on custom keep their sizable values and their approved beyond-tier values; only the rest of their catalog part re-renders. Any other change of a tier-outdated namespace, a change of a label for example, renders its tier again too, and is sized the same way: every plan takes the old values from the quota that Git holds, never from the catalog, so the capacity delta, quotaIncreasePct and networkExposure count what the catalog added since (#710; the record is docs/reviews/2026-11-26-issue-710/README.md). *Built (#26): the tiers-rerender template (`cmapi/src/cmapi/ops/templates/tiers-rerender.yaml`) selects the outdated namespaces from the watch cache that `GET /api/v1/quotas` reads, and opens each request as a PATCH that sends no change; batchSize caps the run's requests open at once and maxOpenPerCluster those on one cluster. A namespace already current in Git is skipped, and one whose new quota is below what its pods request now (the live quota's `status.used`) is skipped and listed. The record: docs/reviews/2026-12-01-issue-26-operations/design.md.*
 
 **Reference implementation.** cmapi/src/cmapi/core/tiers.py, with tests in cmapi/tests/core/test_tiers.py and cmapi/tests/core/test_limitrange_split.py that load every instance's file, cover refusals and catalog checks, and render the example namespace's resourcequota-payments-dev-quota.yaml, limitrange-payments-dev-limits-cpu.yaml and limitrange-payments-dev-limits-memory.yaml byte for byte.
 
@@ -2164,7 +2164,7 @@ cmapi/
 │   ├── capacity.yaml                 # snapshot interval, targets, overcommit
 │   ├── placement.yaml                # score weights, freshness limits, reservation TTL
 │   ├── integrations.yaml             # sync signal, operations engine, event publisher, approval channels, notifier
-│   ├── operations/                   # templates: cluster-onboard, rebuild-verify, adoption-sweep, tiers-rerender, ...
+│   ├── operations/                   # templates: cluster-onboard, rebuild-verify, adoption-sweep, tiers-rerender, ... (built, #26: they ship in src/cmapi/ops/templates/)
 │   ├── policy-bundle.yaml            # tag of the Kyverno bundle in cluster-configs/policies
 │   └── adoption.yaml                 # mounted from the cmapi-adoption ConfigMap
 ├── src/cmapi/
@@ -2195,13 +2195,13 @@ cmapi/
 │   │   ├── notify.py                 # Notifier: email, Teams, Slack
 │   │   ├── events.py                 # EventPublisher and the outbox
 │   │   ├── sync.py                   # SyncSignal: poll, Argo CD Notifications webhook
-│   │   ├── operations.py             # OperationsEngine: builtin, Argo Workflows, Tekton
+│   │   ├── operations.py             # OperationsEngine: builtin (built, #26), Argo Workflows, Tekton
 │   │   ├── kpi/                      # system metrics: one definition for /metrics and /admin/kpi
 │   │   ├── db/                       # SQLAlchemy models, repositories, Alembic migrations
 │   │   └── observability.py          # metrics, structlog, OpenTelemetry
 │   ├── routers/                      # core routes: requests, operations, admin, me
 │   ├── jobs/                         # worker jobs, one module each
-│   ├── ops/                          # operation step library; runs in the worker or as the cmapi-ops image
+│   ├── ops/                          # operation step library and its templates; runs in the worker (#26) or as the cmapi-ops image
 │   ├── capacity/                     # cmapi-capacity service (own entrypoint)
 │   └── plugins/
 │       ├── namespaces/  metadata/  quotas/  tiers/  expiration/
@@ -2271,7 +2271,7 @@ Every module cmapi needs for the features agreed so far: approval-first lifecycl
 | core/notify.py | Email (default), Teams, Slack; notices go to the team DL | Notifier | SMTP or webhooks | 2 | Protocol |
 | core/events.py | Outbox and EventPublisher (none, signed webhook, Kafka) | EventPublisher | db | Backlog | Protocol |
 | core/sync.py | poll (default) or Argo CD Notifications webhook, always confirmed by a read | SyncSignal | argocd client | 2 | Protocol |
-| core/operations.py | builtin engine, Argo Workflows, Tekton | OperationsEngine | ops/ | 5 | Protocol |
+| core/operations.py | builtin engine, Argo Workflows, Tekton | OperationsEngine | ops/ | 5 | Built: the builtin engine (#26); Argo Workflows and Tekton not built |
 | core/kpi/ | One definition per system metric for /metrics and GET /api/v1/admin/kpi | KPI registry | cgroup, db | 1 | Specified |
 | core/db/ | SQLAlchemy models, repositories, Alembic migrations (expand and contract) | tables in Data model | PostgreSQL | 1 | Specified |
 
@@ -2280,7 +2280,7 @@ Every module cmapi needs for the features agreed so far: approval-first lifecycl
 | Module | Endpoints | Uses | Phase | Status |
 | --- | --- | --- | --- | --- |
 | routers/requests.py | GET /requests (status=, approver=me, paged), GET /requests/{id}, /events; :approve, :reject, :cancel, :retry, :revert | lifecycle, approvals ledger, authz, listquery | 2 | Specified |
-| routers/operations.py | POST, GET /operations, :cancel | OperationsEngine | 5 | Specified |
+| routers/operations.py | POST, GET /operations, GET /operations/{id}, :cancel | OperationsEngine | 5 | Built (#26) |
 | routers/admin.py | GET /admin/kpi, POST /admin/reload, /admin/auto-approval:pause and :resume | kpi, config | 1, 2 | Specified |
 | routers/me.py | GET /me: identity, roles, permissions and their environments | authz, identity | 1 | Specified |
 | plugins/namespaces | POST, GET, PATCH, DELETE …/namespaces\[/{ns}\] | tiers, metadata, identity checks, expiration rules, render, approvals | 2 | Specified (its logic is reference code) |
@@ -2392,10 +2392,10 @@ Built in PR #288 (#286 PR-A); not merged, not deployed
 | reservation\_expiry | Every minute | Ends placement reservations past their TTL | 3 |
 | policy\_report\_sweep | Every 5 minutes | cmapi\_policy\_results and the Policies tab cache | 5 |
 | token\_renew | Every minute | Renew bounded baseline imports at the configured point in the issued lifetime | 1 |
-| reconcile | After a restore, or on demand | Rebuilds open requests from bot PRs; auto-approval starts paused | 5 |
+| reconcile | After a restore, or on demand | Rebuilds open requests from bot PRs; auto-approval starts paused | 5. Built (#26) as the reconcile operation: it pauses auto-approval and lists the bot branches and PRs whose requests the database lacks; the rebuild is not built (#762) |
 | kpi\_export | Monthly | KPI rows for the 30-day KPIs | 5 |
 | outbox\_publish | Continuous, when an EventPublisher is on | Drains the outbox | Backlog |
-| operations | POST /operations | tiers-rerender, adoption-sweep, cluster-onboard, rebuild-verify, bulk-migrate through OperationsEngine | 5 |
+| operations | POST /operations | tiers-rerender, adoption-sweep, cluster-onboard, rebuild-verify, bulk-migrate through OperationsEngine | 5. Built (#26): the job `operation_step` runs one step of the built-in engine; tiers-rerender, rebuild-verify, reconcile and cluster-onboard. adoption-sweep and bulk-migrate are not built |
 
 ### cmapi-capacity (capacity/)
 
@@ -2621,7 +2621,7 @@ events:
   syncSignal: notify         # this cluster has Argo CD Notifications configured
 ```
 
-**One step library, any engine.** An operation template is data in config/operations/. Its steps are Python functions in cmapi.ops, shipped both in the worker image and as the cmapi-ops container. The built-in engine calls the functions in-process. The Argo adapter renders the same template into a Workflow with one cmapi-ops container per step, and the Tekton adapter renders a PipelineRun. A template changes in one place and behaves the same on every engine.
+**One step library, any engine.** *Built (#26): the built-in engine, its step library and four templates (tiers-rerender, rebuild-verify, reconcile, cluster-onboard), and the Operations API; the Argo Workflows and Tekton adapters are not. The decisions the design left open, with their sources, are in docs/reviews/2026-12-01-issue-26-operations/design.md: the step's identity (delegation, D3), the retry semantics (Argo's retryStrategy, D4), surviving a dead worker (D5), cancel (D6), how a waiting step ends with its request (D7), and what is not built (D12).* An operation template is data in config/operations/. Its steps are Python functions in cmapi.ops, shipped both in the worker image and as the cmapi-ops container. The built-in engine calls the functions in-process. The Argo adapter renders the same template into a Workflow with one cmapi-ops container per step, and the Tekton adapter renders a PipelineRun. A template changes in one place and behaves the same on every engine.
 
 ```yaml
 # config/operations/cluster-onboard.yaml
@@ -2666,7 +2666,7 @@ class OperationsEngine(Protocol):
     def watch(self) -> AsyncIterator[RunStatus]: ...               # phase changes for cmapi's runs
 ```
 
-**Built-in engine.** Each step is a job of kind operation\_step in the existing jobs table, and its state lives in operation\_steps, so a worker restart resumes where it stopped. Retries follow the template's retry block. A fan-out step gets one row per item, capped per cluster. Without Argo you lose its UI, the workflow archive and pod-level isolation; reports go into the operations row as JSON instead of S3. Cluster bootstrap is the baseline's job, so no step needs cluster-admin.
+**Built-in engine.** *Built (#26): `cmapi/src/cmapi/core/operations.py`, migration `0013`; operation_steps also has `cluster_id`, `inputs` and the row's times, and operations is docs/07's table with the changes 0013's docstring lists.* Each step is a job of kind operation\_step in the existing jobs table, and its state lives in operation\_steps, so a worker restart resumes where it stopped. Retries follow the template's retry block. A fan-out step gets one row per item, capped per cluster. Without Argo you lose its UI, the workflow archive and pod-level isolation; reports go into the operations row as JSON instead of S3. Cluster bootstrap is the baseline's job, so no step needs cluster-admin.
 
 ```sql
 CREATE TABLE operation_steps (
@@ -2681,7 +2681,7 @@ CREATE TABLE operation_steps (
 );
 ```
 
-**Operations API, the same on every engine.** POST /api/v1/operations starts a template; GET /api/v1/operations/{id} is the status of record; POST /api/v1/operations/{id}:cancel stops it. Starting one needs operations:run, held by cmapi-operator and cmapi-admin. Four rules apply whichever engine runs the steps:
+**Operations API, the same on every engine.** POST /api/v1/operations starts a template; GET /api/v1/operations/{id} is the status of record; POST /api/v1/operations/{id}:cancel stops it. Starting one needs operations:run, held by cmapi-operator and cmapi-admin. *Built (#26): each of the four routes, and GET /api/v1/operations, needs operations:run where the run acts (design.md, D9); a start needs an Idempotency-Key.* Four rules apply whichever engine runs the steps:
 
 - Steps change managed objects only by calling cmapi. The only exception is read-only checks.
 - Runs start only through cmapi, which records an operations row and labels Argo or Tekton runs cmapi.net/operation-id.

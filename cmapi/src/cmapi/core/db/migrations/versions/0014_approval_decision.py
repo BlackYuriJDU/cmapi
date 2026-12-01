@@ -10,14 +10,14 @@ https://www.postgresql.org/docs/16/sql-altertable.html, fetched 2026-12-01). So 
 and a pod of the earlier release that inserts an approval during a rolling update, naming no decision, still writes one.
 The check `ck_approvals_decision` holds the two values.
 
-0013 belongs to PR #774, not merged when this was written. This revision depends on nothing in it and revises 0012; the
-pull request that merges second puts the two in one line (docs/reviews/2026-12-01-issue-779-780/design.md).
+This revision depends on nothing in 0013 (the operations tables, #26). It was written beside 0013 and revised 0012 until
+0013 merged first; it now revises 0013, so the chain stays one line (docs/reviews/2026-12-01-issue-779-780/design.md).
 
-The downgrade refuses, and changes nothing, while a rejection is stored: 0012's schema cannot tell it from an approval, so
+The downgrade refuses, and changes nothing, while a rejection is stored: 0013's schema cannot tell it from an approval, so
 the row would count as an approval there. This is the owner's rule from PR #601 for 0009: refuse, never drop.
 
 Revision ID: 0014
-Revises: 0012
+Revises: 0013
 Create Date: 2026-12-01
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0014"
-down_revision = "0012"
+down_revision = "0013"
 branch_labels = None
 depends_on = None
 
@@ -41,7 +41,7 @@ def downgrade() -> None:
     op.execute("LOCK TABLE approvals IN ACCESS EXCLUSIVE MODE")
     stored = op.get_bind().execute(sa.text("SELECT count(*) FROM approvals WHERE decision = 'reject'")).scalar()
     if stored:
-        raise RuntimeError(f"0014 downgrade refused, nothing changed: {stored} rejection(s) are approvals rows, and 0012's "
+        raise RuntimeError(f"0014 downgrade refused, nothing changed: {stored} rejection(s) are approvals rows, and 0013's "
                            "schema would read each one as an approval. Each also has its request.reject audit event and its "
                            "rejected request event. To give up the approving group of each rejection, run DELETE FROM "
                            "approvals WHERE decision = 'reject', then the downgrade again (#780).")

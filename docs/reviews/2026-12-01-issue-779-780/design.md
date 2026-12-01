@@ -95,12 +95,11 @@ the approving group of the seat the person would fill, by the same matching that
 
 ### 6. Migration 0014, and 0013
 
-`0013` is taken by PR #774 (not merged). This migration depends on nothing in it, so it is `0014` and revises `0012`, which is
-the head of `main`. Whichever of the two pull requests merges second must make the chain linear again: if #774 merges first,
-`0014` revises `0013` instead (no database has applied `0014` by then); if this one merges first, #774's migration must become
-`0015` revising `0014`, and never be put before an applied `0014`. `REQUIRED_REVISION` is `0014`.
+`0013` was PR #774's (the operations tables, #26). This migration depends on nothing in it, so it was written as `0014`
+revising `0012`, with the rule that the pull request merging second makes the chain one line. #774 merged first (390655af), so
+`0014` now revises `0013`; no database had applied `0014` before that. `REQUIRED_REVISION` is `0014`.
 
-The downgrade **refuses** while a rejection is stored, and changes nothing: the schema of `0012` cannot tell a rejection from an
+The downgrade **refuses** while a rejection is stored, and changes nothing: the schema of `0013` cannot tell a rejection from an
 approval, so the row would read as an approval there. This follows the owner's rule on PR #601 for migration 0009: "refuse,
 never drop". The refusal names the statement an operator can run to give the rejections' groups up on purpose (`DELETE FROM
 approvals WHERE decision = 'reject'`); each rejection keeps its audit event and its `rejected` request event.
@@ -136,7 +135,7 @@ On the Mac, PostgreSQL 16, database `cmapi_t779`; no cluster.
   after, 39 passed.
 - `cmapi/tests/service/test_reject_decision_779_780.py`: before, all 6 failed (the three refusal tests at the reject's 200,
   the approver-then-reject test, the row test with no approvals row, the migration test with no `0014`); after, 7 passed,
-  with `test_a_database_at_0012_is_behind_this_code`, added after the before-run.
+  with `test_a_database_at_0012_is_behind_this_code` (now `..._0013_...`, after #774 merged), added after the before-run.
 - `cmapi/tests/service/test_decisions_story_18.py` (story #18, from PR #784): Opal's refused reject beside her refused
   approve (every table unchanged, `decision_state`), and the rejection's approvals row in the reject block. Before (main
   5d15e215), 1 failed (the reject answered 200) and 2 passed; after, 3 passed.

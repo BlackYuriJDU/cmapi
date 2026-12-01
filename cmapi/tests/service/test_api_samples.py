@@ -119,15 +119,17 @@ def differences(a: Any, b: Any, path: str = "") -> list[str]:
 
 
 REQUEST_ID = re.compile(r"req-\d{8}-\d{4}")
+OPERATION_ID = re.compile(r"op-\d{8}-[0-9a-f]{8}")
 
 
 def fixed(sample: dict[str, Any]) -> dict[str, Any]:
     """What a sample must keep exactly from one run to the next (#183): the method, the path, the status, the media type and,
     for a problem, its type, title, status and code, and for a create's dry run its metadata: each final value with its source,
-    the same at each run (#479, R9). A request ID in the path has the date and a counter, so it is made neutral.
+    the same at each run (#479, R9). A request ID in the path has the date and a counter, and an operation ID the date and a
+    random part (#26), so each is made neutral.
     The other values differ at each run (IDs, times, etags, cursors) and are held by their shape only."""
     request, response = sample["request"], sample["response"]
-    out = {"method": request["method"], "path": REQUEST_ID.sub("req-<id>", request["path"]),
+    out = {"method": request["method"], "path": OPERATION_ID.sub("op-<id>", REQUEST_ID.sub("req-<id>", request["path"])),
            "status": response["status"], "contentType": response["contentType"]}
     if request["method"] == "POST" and request["path"].endswith("/namespaces?dryRun=true") and response["status"] == 200:
         out["metadata"] = response["body"]["metadata"]
@@ -485,6 +487,20 @@ def test_each_operation_has_a_sample_from_a_run(world):
     rec.call("adoption_adopt", "POST", f"{base}/legacy-tools:adopt?dryRun=true", ola, json_body={})          # 409 not adoptable
     rec.call("adoption_adopt", "POST", f"{adopt_url}?dryRun=true", ola,
              json_body={"labels": {"company.net/lob": "other"}})                                         # 422 adoption-key-held
+
+    # ---- operations (story #26, criterion 3): a tiers-rerender started, listed, read and cancelled on the built-in engine
+    started = rec.call("operations_start", "POST", "/api/v1/operations", opal, key=True,
+                       json_body={"template": "tiers-rerender", "parameters": {"tier": "small", "environments": ["dev"]}})
+    assert started.status_code == 202, started.text
+    op_url = f"/api/v1/operations/{started.json()['operationId']}"
+    rec.call("operations_list_operations", "GET", "/api/v1/operations?template=tiers-rerender", opal)
+    cancelled = rec.call("operations_cancel", "POST", f"{op_url}:cancel", opal)
+    assert cancelled.status_code == 200, cancelled.text
+    run_jobs(ctx)
+    rec.call("operations_get_operation", "GET", op_url, opal)
+    rec.call("operations_cancel", "POST", f"{op_url}:cancel", opal)                                     # 409 ended
+    rec.call("operations_start", "POST", "/api/v1/operations", opal, key=True,
+             json_body={"template": "tier-rerender", "parameters": {}})                                  # 422 unknown template
 
     data = {"operations": dict(sorted(rec.operations.items())), "problems": dict(sorted(rec.problems.items())),
             "operationProblems": dict(sorted(rec.operation_problems.items()))}

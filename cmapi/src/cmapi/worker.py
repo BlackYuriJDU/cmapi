@@ -34,6 +34,7 @@ from cmapi.core.db.repo import JobRepo, LeaseLost, RequestRepo, oldest_open_ages
 from cmapi.core.git.oplog import git_context
 from cmapi.core.kpi import register_collectors
 from cmapi.core.lifecycle import Event as E, State as S
+from cmapi.core.operations import STEP_JOB, job_gave_up
 from cmapi.core.observability import (JOB_FAILURES, JOBS_PENDING, OPEN_REQUEST_AGE, REQUESTS_IN_STATE, configure_logging, log,
                                       start_metrics)
 from cmapi.jobs import HANDLERS, RECURRING
@@ -148,6 +149,8 @@ class Worker:
             JobRepo(s).assert_lease(job_id, self.worker_id, generation)
             if attempts >= MAX_ATTEMPTS or kind in RECURRING:
                 jobs.done(job)
+                if kind == STEP_JOB:
+                    job_gave_up(self.ctx, s, job.payload or {}, err)    # the step's row ends Error, and its run with it (#26)
                 if request_id and kind not in RECURRING:
                     row = repo.get(request_id)
                     repo.event(row, "error", "worker", err[:300])

@@ -87,6 +87,8 @@ PROBLEMS: dict[str, tuple[int, str]] = {
     "reserved-namespace": (422, "kube-tools is reserved"),
     "invalid-namespace-name": (422, "Not a DNS-1123 label"),
     "no-change": (422, "The request changes nothing"),
+    "operation-template-unknown": (422, "No operation template 'tier-rerender'; this build has ['cluster-onboard', "
+                                        "'rebuild-verify', 'reconcile', 'tiers-rerender']"),
     "adoption-key-held": (422, "abc-rnd already has the label company.net/lob: an adoption keeps each key it finds as it is. "
                                "Leave it out, and change it with a request after the adoption"),
     "identity-incomplete": (422, "The token has no employee_id claim"),
@@ -115,6 +117,9 @@ PROBLEMS: dict[str, tuple[int, str]] = {
     "capacity-service-unavailable": (503, "cmapi-capacity cannot be reached"),
     "git-unavailable": (502, "The Git host answered 500"),
     "validator-unavailable": (503, "kubeconform did not start"),
+    "operations-engine-unavailable": (503, "The argo-workflows engine that integrations.yaml operations.engine names has "
+                                           "no adapter in this build; set it to builtin, which runs the same templates in the "
+                                           "cmapi worker"),
     "validator-busy": (503, "The policy check is temporarily busy. Try again after the delay in Retry-After."),
     "internal-error": (500, "The service failed. Give the X-Request-Id of this answer to the platform team"),
     "docs-assets-missing": (503, "The Swagger UI bundle is not in /opt/app-root/static"),
@@ -218,6 +223,7 @@ PROBLEM_EXTRAS: dict[str, dict[str, Any]] = {
     "folder-not-utf8": {"paths": ["clusters/CRC/namespaces/payments-dev/caf\\xe9.yaml"]},
     "folder-not-yaml": {"paths": ["clusters/CRC/namespaces/payments-dev/namespace.yaml"]},
     "several-resource-quotas": {"resourceQuotas": ["payments-dev-objects", "payments-dev-quota"]},
+    "operation-template-unknown": {"templates": ["cluster-onboard", "rebuild-verify", "reconcile", "tiers-rerender"]},
     # the instance that serves qa, from instance.yaml directory (core/config.py environment_not_served, #671)
     "environment-not-served": {"instanceUrl": "https://cmapi-staging.ephico2real.com",
                                "portalUrl": "https://portal-staging.ephico2real.com"},

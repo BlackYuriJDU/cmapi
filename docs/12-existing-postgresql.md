@@ -167,8 +167,8 @@ server certificate's name is the one the pods will connect to (`verify-full` che
   row (ALTER TABLE, Notes), so every existing row reads as an approval. The check scans `approvals` under the ACCESS EXCLUSIVE
   lock of the same transaction. **The window:** a pod of the earlier release beside the 0014 schema still writes approvals
   correctly (the default), but its ledger reads every row, so the view of a rejected request that it serves lists the
-  rejecter among the approvals. No decision depends on that list once a request is rejected. **Back to 0012:**
-  `cmapi-migrate 0012 --downgrade` refuses, and changes nothing, while a rejection is stored, because 0012's schema would read
+  rejecter among the approvals. No decision depends on that list once a request is rejected. **Back to 0013:**
+  `cmapi-migrate 0013 --downgrade` refuses, and changes nothing, while a rejection is stored, because 0013's schema would read
   it as an approval. Each rejection also has its `request.reject` audit event and its `rejected` request event. To give up
   the rejections' approving groups on purpose, delete those rows (`DELETE FROM approvals WHERE decision = 'reject'`), then
   run the downgrade again.

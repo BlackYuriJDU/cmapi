@@ -1,0 +1,15 @@
+# docs/07, the template catalogue: after a rebuild, "Fan out per namespace folder: Git against live [...]; drift report".
+# Read-only: each namespace folder of the cluster in Git is read against the live cluster with the read that ends a request
+# (core/plan_read.py, #751), and each difference goes into the report. Nothing is written to Git or to the cluster.
+name: rebuild-verify
+description: Read every namespace folder of one cluster in Git against the live cluster and report each difference.
+scope: cluster
+parameters:
+  - {name: cluster-id, type: string, required: true, description: "The cluster that was rebuilt"}
+  - {name: parallelism, type: integer, default: 10, minimum: 1, maximum: 100,
+     description: "At most this many namespaces read at once"}
+retry: {limit: 3, backoff: 30s, factor: 2}
+steps:
+  - {name: list-folders}
+  - {name: verify-namespace, after: [list-folders], withParam: "{{steps.list-folders.outputs.items}}",
+     parallelism: "{{parameters.parallelism}}"}
