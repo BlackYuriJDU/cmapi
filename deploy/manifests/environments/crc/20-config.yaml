@@ -31,7 +31,7 @@ data:
         webUrl: "https://github.com"
         url: "git@github.com:ephico2real2/cmapi-cluster-configs.git"   # SSH with the bot's key (docs/19); the token stays for the PR
         username: "cmapi-git-bot"
-        hostChecks: false
+        hostChecks: true      # ci/* from the config repository's Actions; the worker posts cmapi/check alone (#60, docs/19)
       directory: {"prod":{"environments":["prod"],"url":"https://cmapi.ephico2real.com"},"staging":{"environments":["qa","uat"],"url":"https://cmapi-staging.ephico2real.com"}}
       docs: {"enabled":true}
       problems: {"typeBase":"https://cmapi.apps-crc.testing/problems/"}

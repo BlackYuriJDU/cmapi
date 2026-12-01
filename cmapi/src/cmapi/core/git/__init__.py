@@ -37,7 +37,7 @@ def make_provider(kind: str, api_url: str, repository: str, token: str, *, defau
                   workdir: Path | str | None = None, credentials_dir: Path | str = "/etc/cmapi/git-bot",
                   ssh_dir: Path | str | None = None, known_hosts_dir: Path | str | None = None,
                   ca_bundle: Path | str | None = None, username: str | None = None, commit_email: str | None = None,
-                  host_checks: bool = False, post_status: bool = False, size_limit: int = 1 << 30) -> HostGitProvider:
+                  host_checks: bool = True, post_status: bool = False, size_limit: int = 1 << 30) -> HostGitProvider:
     """git_layer: the worker writes through the Git layer; the API process reads through the host API (F2)."""
     if kind not in PROVIDERS:
         raise ValueError(f"unknown git provider {kind}; one of {sorted(PROVIDERS)}")

@@ -40,7 +40,10 @@ Signed in as `cmapi-git-bot`:
    | Pull requests | Read and write | Open, read, merge and close the PR, and its comments |
    | Metadata | Read-only | Every call (GitHub sets it) |
 
-   Do not add Checks. A fine-grained token cannot call GitHub's Checks API, and cmapi does not use it (BUG-69, #279). Add Commit statuses only when `instance.git.hostChecks` or `instance.git.postStatus` is `true`. Both are `false` by default.
+   | Actions | Read-only | Host CI (`instance.git.hostChecks`, on by default): the workflow runs of the PR head and their jobs `ci/kubeconform` and `ci/kyverno` |
+   | Commit statuses | Read and write | Host CI, or `instance.git.postStatus`: posting `cmapi/check` |
+
+   Do not add Checks. A fine-grained token has no Checks permission, and cmapi does not use the Checks API (BUG-69, #279). The Actions permission covers `GET /repos/{owner}/{repo}/actions/runs` and `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` ([Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens), "Repository permissions for Actions", read on 2026-12-01). Leave out Actions and Commit statuses only when both `hostChecks` and `postStatus` are `false`.
 5. Click **Generate token**, and copy it. GitHub shows it only once.
 
 Load it from the clipboard on stdin, so it is on no command line, in no shell history and on no screen:
@@ -163,5 +166,7 @@ The account and the credentials of each host (bot account, deploy key, access to
 | A Git operation is refused for the host key | The host's key is not in `known_hosts`, or it changed | Compare with the host's published fingerprints (section 4). Add a key only after that check |
 | `No user exists for uid ...` from ssh | The container runs as a UID with no `/etc/passwd` entry, outside CRI-O | cmapi sets nss_wrapper for its ssh processes when this happens. On OpenShift, CRI-O adds the entry, and `/etc/passwd` stays `0644` |
 | A PR call answers 401 or 403 | The token expired or was revoked, or a permission of section 2 is missing | A new token (section 6) |
+| Every request fails at `pr_checks` with `ci_runs: GET .../actions/runs page 1: 403 ... Resource not accessible by personal access token` | Host CI is on and the token has no Actions read | Add **Actions: Read-only** to the token (section 2) |
+| Requests wait at `pr_checks` ("waiting for ci/kubeconform, ci/kyverno from the Git host's CI") and fail at `delivery.syncTimeout` | The repository's workflow did not run on the PR, or its jobs are not named `ci/kubeconform` and `ci/kyverno` | Copy `examples/cluster-configs/.github/` into the repository. The job names are the contract |
 | Every request ends `failed` at push_branch, with "a head that is not cmapi's" | A person pushed to a `cmapi/*` branch | cmapi never overwrites a person's commit. Remove that branch on the host, then `:retry` the request |
 | A request stays `merge_failed` | The merge was refused after the change was applied: a conflict, a moved folder, or the host refused | The reason is on the PR and on the request's timeline. Fix the cause, then `:retry`. cmapi never rolls the cluster back |

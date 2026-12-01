@@ -1,21 +1,29 @@
 """GitHub: the Git layer for every branch, commit and read in the worker (core/git/workspace.py), and REST for the PR (#286).
 
 The worker writes the request branch with git, pushes it with a lease, and deletes it with a lease. GitHub's REST API opens the
-PR, reads its state, merges it pinned to a sha, comments and closes. Nothing reads the Checks API: a fine-grained token cannot
-call it (BUG-69, #279). Host CI is optional and off by default (instance.git.hostChecks): when it is on, pr_status reads the
-commit statuses alone. The worker posts its own checks as commit statuses only when host CI or instance.git.postStatus is on
-(the arbitration, row 11).
+PR, reads its state, merges it pinned to a sha, comments and closes.
+
+Host CI is on by default (instance.git.hostChecks, #60): the config repository's GitHub Actions run kubeconform and Kyverno, and
+pr_status reads their outcome as the workflow jobs ci/kubeconform and ci/kyverno of the PR head, through the Actions API. Not
+the commit statuses: an Actions job reports a check run, never a commit status (measured on cmapi-cluster-configs, 2026-12-01),
+and a status can be posted by any token that holds Commit statuses write, the bot's included. Not the Checks API either: a
+fine-grained token has no Checks permission (BUG-69, #279), while "Actions" read covers the runs and jobs endpoints (GitHub,
+"Permissions required for fine-grained personal access tokens", fetched 2026-12-01). The worker posts one commit status,
+cmapi/check, and never a ci/* context on GitHub. With hostChecks false it reads no CI and posts nothing unless
+instance.git.postStatus is on (the arbitration of #286, row 11).
 
 The API process has no Git layer: the bot's SSH key is mounted in the worker alone (F2), so plan-time reads of a folder, the
 branch head and the log go through the contents, branches and commits endpoints with the bot's token, as before #286 (the
 arbitration, row 12: for PR-A).
 
 The bot account's token: Contents read and write (git fetch and push over HTTPS, and the reads above), Pull requests read and
-write, Metadata read; Commit statuses read and write only with host CI or postStatus. Endpoints as documented by GitHub (2026-11):
+write, Metadata read; with host CI on (the default), Actions read and Commit statuses read and write; Commit statuses read and
+write alone with postStatus. Endpoints as documented by GitHub (2026-11, 2026-12):
 
     GET  /repos/{o}/{r}/pulls?head=&state=open      POST /repos/{o}/{r}/pulls          GET /repos/{o}/{r}/pulls/{n}
     PUT  /repos/{o}/{r}/pulls/{n}/merge {sha}       PATCH /repos/{o}/{r}/pulls/{n}     POST /repos/{o}/{r}/issues/{n}/comments
-    GET  /repos/{o}/{r}/commits/{sha}/status        POST /repos/{o}/{r}/statuses/{sha} GET /repos/{o}/{r}/pulls?state=open (list)
+    GET  /repos/{o}/{r}/actions/runs?head_sha=      GET /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest
+    POST /repos/{o}/{r}/statuses/{sha}              GET /repos/{o}/{r}/pulls?state=open (list)
     The API process, reads only: GET /repos/{o}/{r}/branches/{b}, /contents/{path}?ref= (the folder's tree sha), /commits?sha=,
     /git/commits/{sha}, /git/trees/{sha}[?recursive=1] (the folder read_folder reads, and the one a delete lists, #616),
     /git/blobs/{sha} (a manifest)
@@ -36,11 +44,26 @@ def _worse(a: CheckState | None, b: CheckState) -> CheckState:
     return max(a or b, b, key=("success", "pending", "failure").index)
 
 
+def _job_state(job: Mapping[str, Any]) -> CheckState:
+    """What one workflow job says about a required check (the rule of #87, e6300b8c, on the job that reports the check run).
+    Unfinished is pending, whatever else the job carries; a null conclusion has not reported an outcome yet, even when status
+    already says completed. Finished is a pass only on success. GitHub's branch protection also passes skipped and neutral, but
+    here ci/* is the evidence that the validation ran and passed, and a skipped job validated nothing, so they fail."""
+    conclusion = job.get("conclusion")
+    if job.get("status") != "completed" or conclusion is None:
+        return "pending"
+    return "success" if conclusion == "success" else "failure"
+
+
 class GitHubProvider(HostGitProvider):
     name = "github"
+    posts_ci = False         # ci/* come from the repository's Actions or from nobody; the worker posts cmapi/check alone (#60)
     MAX_PAGES = 100      # 10,000 entries: past this a host is not answering a list, and a partial list must not read as complete
+    # "This endpoint will return up to 1,000 results for each search when using the following parameters: ... head_sha" (REST
+    # docs, Workflow runs, fetched 2026-12-01): that many runs on one commit may be a list GitHub cut.
+    MAX_RUNS_PER_SHA = 1000
 
-    def __init__(self, api_url: str, repository: str, token: str, *, workspace=None, host_checks: bool = False,
+    def __init__(self, api_url: str, repository: str, token: str, *, workspace=None, host_checks: bool = True,
                  post_status: bool = False, **kw: Any):
         super().__init__(api_url, repository, token, **kw)
         self.workspace = workspace
@@ -247,12 +270,23 @@ class GitHubProvider(HostGitProvider):
             merged = bool(p.get("merged"))
             return PrStatus(state="merged" if merged else "closed", checks={}, merge_sha=p.get("merge_commit_sha") if merged else None,
                             head_sha=head)
+        return PrStatus(state="open", checks=self._actions_checks(head) if self.external_ci else {}, head_sha=head)
+
+    def _actions_checks(self, head: str) -> dict[str, CheckState]:
+        """The workflow jobs of every Actions run on the PR head, by job name: a job named ci/kyverno is the check run
+        ci/kyverno that branch protection requires (measured: the job and its check run share their name and id). filter=latest
+        reads a re-run's newest attempt alone. Two jobs of one name read as the worse, so a job of another workflow that passes
+        never hides the failure of the configured one. Commit statuses are not read: the worker's own token can post those."""
+        runs = self._pages("ci_runs", f"{self._repo()}/actions/runs", "workflow_runs", head_sha=head)
+        if len(runs) >= self.MAX_RUNS_PER_SHA:
+            raise IncompleteList(f"{len(runs)} workflow runs on {head[:8]}: GitHub lists at most {self.MAX_RUNS_PER_SHA}")
         checks: dict[str, CheckState] = {}
-        if self.external_ci:          # host CI on: the commit statuses, never the Checks API
-            for st in self._pages("status_read", f"{self._repo()}/commits/{head}/status", "statuses"):
-                reported: CheckState = {"success": "success", "pending": "pending"}.get(st["state"], "failure")
-                checks[st["context"]] = _worse(checks.get(st["context"]), reported)
-        return PrStatus(state="open", checks=checks, head_sha=head)
+        for run in runs:
+            if run.get("head_sha") != head:     # the filter is GitHub's; a run of another commit says nothing about this one
+                continue
+            for job in self._pages("ci_jobs", f"{self._repo()}/actions/runs/{run['id']}/jobs", "jobs", filter="latest"):
+                checks[job["name"]] = _worse(checks.get(job["name"]), _job_state(job))
+        return checks
 
     def set_check(self, sha: str, context: str, state: CheckState, description: str, target_url: str | None = None) -> None:
         body: dict[str, Any] = {"context": context, "state": state, "description": description[:140]}

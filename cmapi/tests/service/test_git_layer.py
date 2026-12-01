@@ -99,7 +99,9 @@ def layer(test_config, fresh_db, keys, monkeypatch, tmp_path):
     import cmapi.core.context as context_mod
     monkeypatch.setattr(context_mod, "CliValidator", lambda *a, **k: validator)
     ctx = build_context(s, start_registry=False, import_source=OneSecret())
-    assert isinstance(ctx.git, GitHubProvider) and ctx.git.workspace is not None and not ctx.git.post_statuses
+    # GitHub's defaults (#60): host CI on, so the worker reads ci/* from Actions and posts cmapi/check alone.
+    assert isinstance(ctx.git, GitHubProvider) and ctx.git.workspace is not None
+    assert (ctx.git.external_ci, ctx.git.post_statuses, ctx.git.posts_ci) == (True, True, False)
     host = StubGitHub(bare)
     ctx.git._client = httpx.Client(base_url=API, transport=httpx.MockTransport(host), headers=ctx.git._client.headers)
     ctx.registry.client_factory = lambda *a, **k: kube
@@ -196,7 +198,8 @@ def test_7_2_a_b_apply_mode_applies_from_the_branch_before_the_merge(layer, monk
     assert f"{FOLDER}/namespace.yaml" in main_files(w.bare, FOLDER)
     assert w.host.head(f"cmapi/CRC/{rid}") is None, "git_cleanup deleted the branch with a lease"
     assert not (w.ctx.git.workspace.root / "CRC" / rid).exists(), "the worktree is gone"
-    assert not w.host.statuses, "host CI off: no commit status posted"
+    head = w.host.prs[1]["sha"]
+    assert w.host.statuses == {head: {"cmapi/check": "success"}}, "host CI on: cmapi/check alone, never a ci/* (#60)"
     assert applied_head
 
 
@@ -645,26 +648,89 @@ def test_7_3_c_a_refusal_logs_status_and_message_and_never_the_token(capsys):
     assert PLATFORM_REQUESTS.labels("github", "pr_find", "4xx")._value.get() == before + 1
 
 
-def test_7_3_host_ci_off_reads_no_status_and_on_reads_statuses_never_check_runs():
+def test_7_3_host_ci_off_reads_nothing_and_on_reads_the_actions_jobs_never_statuses_or_check_runs():
     seen = []
+    sha = "c" * 40
 
     def handle(request):
         seen.append(request.url.path)
         if request.url.path.endswith("/pulls/7"):
-            return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": "c" * 40, "ref": "cmapi/CRC/r1"}})
-        if request.url.path.endswith("/status"):
-            return httpx.Response(200, json={"statuses": [{"context": "ci/kyverno", "state": "success"}]})
+            return httpx.Response(200, json={"state": "open", "merged": False, "head": {"sha": sha, "ref": "cmapi/CRC/r1"}})
+        if request.url.path.endswith("/actions/runs"):
+            assert request.url.params["head_sha"] == sha
+            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [{"id": 5, "head_sha": sha}]})
+        if request.url.path.endswith("/actions/runs/5/jobs"):
+            return httpx.Response(200, json={"total_count": 1, "jobs": [{"name": "ci/kyverno", "status": "completed",
+                                                                        "conclusion": "success"}]})
         raise AssertionError(request.url.path)
 
     from cmapi.core.ports import PrRef
-    pr = PrRef(7, "u", "cmapi/CRC/r1", "c" * 40)
-    off = GitHubProvider(API, "o/r", "t")
+    pr = PrRef(7, "u", "cmapi/CRC/r1", sha)
+    off = GitHubProvider(API, "o/r", "t", host_checks=False)
     off._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
     assert off.pr_status(pr).checks == {} and not off.external_ci and not off.post_statuses
-    on = GitHubProvider(API, "o/r", "t", host_checks=True)
+    on = GitHubProvider(API, "o/r", "t")
     on._client = httpx.Client(base_url=API, transport=httpx.MockTransport(handle))
-    assert dict(on.pr_status(pr).checks) == {"ci/kyverno": "success"} and on.post_statuses
-    assert not any("check-runs" in p or "check-suites" in p for p in seen)
+    assert dict(on.pr_status(pr).checks) == {"ci/kyverno": "success"} and on.external_ci and on.post_statuses
+    assert not any("check-runs" in p or "check-suites" in p or "/status" in p for p in seen)
+
+
+def test_7_3_with_githubs_defaults_the_worker_posts_only_cmapi_check_and_waits_for_ci_from_actions(layer):
+    """#60: the config repository's Actions run kubeconform and Kyverno. Until both jobs report, the request waits: no commit
+    status, no apply, no merge. Then the worker posts cmapi/check alone, and never a ci/* context."""
+    w = layer
+    w.host.workflow = {"ci/kubeconform": None, "ci/kyverno": None}            # the workflow started; nothing finished
+    rid = w.create()
+    ran = drive(w.ctx, limit=6)
+    assert ran[:2] == ["push_branch", "open_pr"] and set(ran[2:]) == {"pr_checks"}, ran
+    head = w.host.prs[1]["sha"]
+    v = w.view(rid)
+    assert v["status"] == "pr_open" and not w.host.merges and not w.kube.applied, [(e["event"], e["note"]) for e in v["events"]]
+    assert w.host.statuses == {}, "nothing is posted while host CI runs"
+    assert [e["note"] for e in v["events"] if e["event"] == "ci_wait"] == \
+        ["waiting for ci/kubeconform, ci/kyverno from the Git host's CI"]
+    w.host.finish(head, "ci/kubeconform", "success")
+    w.host.finish(head, "ci/kyverno", "success")
+    assert drive(w.ctx)[:3] == ["pr_checks", "apply", "merge"]
+    assert w.view(rid)["status"] == "synced" and len(w.host.merges) == 1
+    assert w.host.statuses == {head: {"cmapi/check": "success"}}, "the worker posts cmapi/check alone"
+    assert ("GET", "/repos/cmapi/cluster-configs-test/actions/runs") in w.host.requests
+
+
+@pytest.mark.parametrize("config", ["default", "hostChecks-true"])
+def test_7_3_a_pr_does_not_merge_on_ci_statuses_that_only_the_worker_posted(layer, config):
+    """#60: a ci/* commit status that the bot's own token posted is the worker vouching for itself. It is never read as CI, so
+    with the repository's Actions silent the request waits, and past syncTimeout it fails with its PR closed, never merged."""
+    w = layer
+    if config == "hostChecks-true":          # the same, set explicitly; before #60 this read the commit statuses
+        w.ctx.git.external_ci = w.ctx.git.post_statuses = True
+    w.host.workflow = None                    # no Actions run on the PR
+    rid = w.create()
+    drive(w.ctx, limit=2)
+    head = w.host.prs[1]["sha"]
+    for context in ("ci/kubeconform", "ci/kyverno"):          # posted through the bot's token, as a compromised worker could
+        w.ctx.git.set_check(head, context, "success", "forged")
+    drive(w.ctx, limit=3)
+    assert w.view(rid)["status"] == "pr_open" and not w.host.merges and not w.kube.applied
+    w.ctx.delivery = replace(w.ctx.delivery, poll_seconds=0, sync_timeout_seconds=0)
+    drive(w.ctx)
+    v = w.view(rid)
+    assert v["status"] == "failed" and w.host.prs[1]["state"] == "closed", [(e["event"], e["note"]) for e in v["events"]]
+    assert not w.host.merges and not w.kube.applied and main_files(w.bare, FOLDER) == {}
+    assert "cmapi/check" not in w.host.statuses[head], "no cmapi check is posted for a head whose CI never reported"
+    assert not [p for _, p in w.host.requests if p.endswith(f"/commits/{head}/status")], "a commit status is never read as CI"
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped", "neutral", "timed_out"])
+def test_7_3_an_actions_job_that_did_not_pass_fails_the_request_without_a_merge(layer, conclusion):
+    w = layer
+    w.host.workflow = {"ci/kubeconform": "success", "ci/kyverno": conclusion}
+    rid = w.create()
+    drive(w.ctx)
+    v = w.view(rid)
+    assert v["status"] == "failed" and w.host.prs[1]["state"] == "closed" and not w.host.merges, v["events"]
+    assert not w.kube.applied
+    assert any("ci/kyverno: failure" in (e["note"] or "") for e in v["events"] if e["event"] == "ci"), v["events"]
 
 
 # --------------------------------------------------------------------------- 7.4 concurrency

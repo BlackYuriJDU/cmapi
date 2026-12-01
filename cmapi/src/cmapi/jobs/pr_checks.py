@@ -3,13 +3,14 @@
 status, and merge with the expected head when all are green. A closed PR, a failed check, or a head that
 moved is failed; a Git host outage, or a validator that could not run, is retried.
 
-On a host whose own CI reports ci/* (git.external_ci: GitHub, from the config repository's Actions) the
-worker reads those two contexts and never posts them. A context not reported yet is a wait, polled at
-delivery.pollInterval, spending no attempts and bounded by delivery.syncTimeout from when the job was
-queued; past that the request is failed. A failed one ends the wait at once. The local validators still
-run once CI has finished: CI's green does not excuse what they refuse. On the Gitea stand-in, which has no
-runner, the worker posts ci/* from those validators, as it always has (#60). GitHub's host CI is off by default since #286:
-the worker then posts ci/* the same way, and never reads the Checks API.
+On a host whose own CI reports ci/* (git.external_ci: GitHub, from the config repository's Actions jobs, on by default since
+#60) the worker reads those two contexts and never posts them: it posts cmapi/check alone, so the checks that branch protection
+pins to the GitHub Actions app come from a runner the worker does not hold. A context not reported yet is a wait, polled at
+delivery.pollInterval, spending no attempts and bounded by delivery.syncTimeout from when the job was queued; past that the
+request is failed. A failed one ends the wait at once. The local validators still run once CI has finished: CI's green does
+not excuse what they refuse. On the Gitea stand-in, which has no runner, the worker posts ci/* from those validators, as it
+always has: what is left of #60 there goes with the stand-in (#85). GitHub never posts ci/* (posts_ci): with
+instance.git.hostChecks false it reads no CI, and posts cmapi/check alone when postStatus is on.
 
 Since #286 the checks are one job and the merge another (Fable's design, 2). When every check passes, the merge check runs
 (git merge-tree and the plan's base; a refusal before any apply is superseded), then: with delivery.mode apply a create or a
@@ -128,7 +129,7 @@ def _pr_checks(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobR
     link = f"{ctx.cfg.raw_instance['instance'].get('publicUrl', '')}/api/v1/requests/{row.request_id}"
     if ctx.git.post_statuses:
         jobs.fence()                   # the statuses are external writes: a worker whose lease was claimed posts none
-        if not ctx.git.external_ci:
+        if ctx.git.posts_ci and not ctx.git.external_ci:
             ctx.git.set_check(head, CONTEXT_KUBECONFORM, "failure" if kc else "success",
                               "; ".join(f.message for f in kc)[:200] or "schema ok", link)
             ctx.git.set_check(head, CONTEXT_KYVERNO, "failure" if ky else "success",

@@ -262,7 +262,14 @@ def sshd(root: Path) -> Iterator[dict[str, object]]:
 class StubGitHub:
     """GitHub's REST paths that core/git/github.py calls for the PR, served over a real bare repository: a merge is a real merge
     commit on main, made with git merge-tree and refused on a conflict, as GitHub refuses an unmergeable PR (405). Shaped by
-    GitHub's REST docs (2026-11). Records each request, and refuses any path the adapter must not call (the Checks API above all)."""
+    GitHub's REST docs (2026-11, 2026-12). Records each request, and refuses any path the adapter must not call (the Checks API
+    above all, BUG-69). It serves the commit statuses as GitHub does; a test asserts that the adapter does not read them (#60).
+
+    The config repository's Actions (#60): opening a PR runs `workflow` on its head, one run whose jobs are named by its keys, as
+    cmapi-cluster-configs' ci.yml does (measured 2026-12-01: run 45649310281, jobs ci/kubeconform and ci/kyverno). A value is
+    the job's conclusion; None is a job still in progress. workflow None starts no run. finish() completes a job later."""
+
+    WORKFLOW = {"ci/kubeconform": "success", "ci/kyverno": "success"}
 
     def __init__(self, bare: Path, repository: str = "cmapi/cluster-configs-test"):
         import itertools
@@ -271,6 +278,8 @@ class StubGitHub:
         self.owner = repository.split("/")[0]
         self.prs: dict[int, dict] = {}
         self.statuses: dict[str, dict[str, str]] = {}
+        self.workflow: dict[str, str | None] | None = dict(self.WORKFLOW)
+        self.runs: list[dict] = []
         self.comments: list[tuple[int, str]] = []
         self.requests: list[tuple[str, str]] = []
         self.merge_hook = None
@@ -288,6 +297,21 @@ class StubGitHub:
     def head(self, branch: str) -> str | None:
         p = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", ok=(0, 1))
         return p.stdout.decode().strip() or None
+
+    def run_workflow(self, sha: str, jobs: dict[str, str | None]) -> dict:
+        """One workflow run on sha, shaped as GET actions/runs and actions/runs/{id}/jobs answer it."""
+        run_id = 46_000_000_000 + len(self.runs)
+        run = {"id": run_id, "head_sha": sha, "path": ".github/workflows/ci.yml", "event": "pull_request",
+               "jobs": [{"id": run_id * 10 + i, "run_id": run_id, "name": name, "head_sha": sha,
+                         "status": "in_progress" if conclusion is None else "completed", "conclusion": conclusion}
+                        for i, (name, conclusion) in enumerate(jobs.items())]}
+        self.runs.append(run)
+        return run
+
+    def finish(self, sha: str, name: str, conclusion: str) -> None:
+        """The newest run on sha completes its job name with conclusion."""
+        job = next(j for r in reversed(self.runs) if r["head_sha"] == sha for j in r["jobs"] if j["name"] == name)
+        job.update(status="completed", conclusion=conclusion)
 
     def _pr(self, n: int) -> dict:
         p = self.prs[n]
@@ -333,6 +357,8 @@ class StubGitHub:
             n = next(self._numbers)
             self.opened += 1
             self.prs[n] = {"ref": body["head"], "state": "open", "merged": False, "sha": self.head(body["head"]), "title": body["title"]}
+            if self.workflow is not None:          # on: pull_request (opened)
+                self.run_workflow(self.prs[n]["sha"], self.workflow)
             if self.fail.get("pr_open") == "after":
                 del self.fail["pr_open"]
                 return httpx.Response(502, json={"message": "stub: opened, then failed"})
@@ -386,7 +412,16 @@ class StubGitHub:
             self.statuses.setdefault(m[1], {})[body["context"]] = body["state"]
             return httpx.Response(201, json={})
         m = _re.fullmatch(r"/commits/(\w+)/status", path)
-        if m and request.method == "GET":
+        if m and request.method == "GET":          # served as GitHub serves it; the adapter must not read it as CI (#60)
             sts = [{"context": c, "state": st} for c, st in self.statuses.get(m[1], {}).items()]
             return httpx.Response(200, json={"state": "success", "statuses": sts, "total_count": len(sts)})
+        if path == "/actions/runs" and request.method == "GET":
+            sha = request.url.params.get("head_sha")
+            runs = [{k: v for k, v in r.items() if k != "jobs"} for r in self.runs if sha is None or r["head_sha"] == sha]
+            return httpx.Response(200, json={"total_count": len(runs), "workflow_runs": runs})
+        m = _re.fullmatch(r"/actions/runs/(\d+)/jobs", path)
+        if m and request.method == "GET":
+            assert request.url.params.get("filter") == "latest", "a re-run's newest attempt alone"
+            jobs = next((r["jobs"] for r in self.runs if r["id"] == int(m[1])), [])
+            return httpx.Response(200, json={"total_count": len(jobs), "jobs": jobs})
         raise AssertionError(f"{request.method} {path} is not a call the GitHub adapter makes")
