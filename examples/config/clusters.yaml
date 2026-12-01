@@ -1,17 +1,15 @@
-# Source: docs/01-design-and-architecture.md
+# Source: docs/01-design-and-architecture.md, as cmapi builds it (#264): the entries sit under the one key clusters, as a
+# list or as a mapping of cluster ID to entry. A key or a value that no built code honours stops the start, naming its issue.
 # config/clusters.yaml
+clusters:
 - clusterId: OCP_GF1
   environment: prod                 # rnd | dev | qa | uat | prod
-  gitopsPath: clusters/OCP_GF1
+  gitopsPath: clusters/OCP_GF1      # the only folder built: clusters/<clusterId> (another is #766)
   writes: true
-  syncSignal: notify                # poll | notify
+  syncSignal: poll                  # poll; notify is #767
   thanosUrl: null                   # optional; default is the thanos-querier Route
-  metadata:
-    region: us-central
-    zones: [us-central-1a, us-central-1b, us-central-1c]
-    datacenter: dfw-dc2
-    provider: vsphere
-    labels: {business-unit: commercial, gpu: "false"}
+  labels: {region: us-central}      # what match.clusterSelector reads
+  # metadata (region, zones, datacenter, provider, labels) is #768: not built, so a non-empty block is refused
   placement:
     enabled: true
     maxNamespaces: 400

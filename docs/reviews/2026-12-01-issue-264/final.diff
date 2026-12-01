@@ -1,0 +1,648 @@
+diff --git a/cmapi/src/cmapi/core/registry.py b/cmapi/src/cmapi/core/registry.py
+index 98712b0..5dd736d 100644
+--- a/cmapi/src/cmapi/core/registry.py
++++ b/cmapi/src/cmapi/core/registry.py
+@@ -35,7 +35,7 @@ from copy import copy, deepcopy
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from pathlib import Path
+-from typing import Any, Callable, Iterable, Mapping
++from typing import Any, Callable, Iterable, Iterator, Mapping
+ from urllib.parse import urlparse
+ 
+ import httpx
+@@ -226,7 +226,7 @@ def _placement_problem(block: Any) -> str | None:
+     `maxNamespaces`, `overcommit` "overrides the environment default", `weight` "0 to 2; biases the placement score")."""
+     if not isinstance(block, Mapping):
+         return "must be a mapping"
+-    unknown = sorted(set(block) - PLACEMENT_KEYS)
++    unknown = sorted(map(str, set(block) - PLACEMENT_KEYS))      # as text: keys of two types do not sort
+     if unknown:
+         return f"has unknown keys {unknown}; it takes {sorted(PLACEMENT_KEYS)}"
+     if "enabled" in block and not isinstance(block["enabled"], bool):
+@@ -300,7 +300,11 @@ def _entries(raw: Any) -> tuple[list[tuple[Any, Any]], list[str]]:
+     if entries is None:
+         return [], problems
+     if isinstance(entries, Mapping):
+-        return list(entries.items()), problems
++        # A key such as 42 or null is not text, and no import Secret's cluster ID, which is text, would ever be that cluster.
++        named = [(cid, e) for cid, e in entries.items() if isinstance(cid, str) and cid]
++        problems += [f"cluster {cid!r}: a cluster ID is text, and not empty: put a value such as 42 or true in quotes"
++                     for cid in entries if not (isinstance(cid, str) and cid)]
++        return named, problems
+     if not isinstance(entries, list):
+         return [], [*problems, f"clusters is a mapping of cluster ID to entry or a list of entries, not a "
+                                f"{type(entries).__name__}"]
+@@ -314,10 +318,52 @@ def _entries(raw: Any) -> tuple[list[tuple[Any, Any]], list[str]]:
+     return out, problems
+ 
+ 
++def _twice_written_keys(node: yaml.Node | None, done: set[int]) -> Iterator[str]:
++    """Each key that a mapping of the file writes twice, with its line (#264's review). YAML 1.2.2, 3.2.1.1, says of a
++    mapping that "each of the keys is unique" (https://yaml.org/spec/1.2.2/#3211-nodes), and PyYAML 6.0.2 does not check:
++    its `construct_mapping` runs `mapping[key] = value` for each pair, so the last one stays and nothing is said
++    (https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145, both read 2026-12-01). A cluster written
++    twice, with `writes: false` only the first time, loaded as a writable cluster.
++
++    This reads the nodes that `yaml.compose` returns, where each mapping still holds the pairs as the file writes them. A
++    key that a merge (`<<: *base`) brings and the entry writes again is therefore not a duplicate, and still overrides."""
++    if node is None or id(node) in done:       # an alias (`*base`) is the node of its anchor: read once
++        return
++    done.add(id(node))
++    if isinstance(node, yaml.MappingNode):
++        seen: set[tuple[str, str]] = set()
++        for key, value in node.value:
++            if isinstance(key, yaml.ScalarNode):
++                if (key.tag, key.value) in seen:
++                    yield f"line {key.start_mark.line + 1}: the key {key.value!r} is written twice in one mapping"
++                seen.add((key.tag, key.value))
++            yield from _twice_written_keys(value, done)
++    elif isinstance(node, yaml.SequenceNode):
++        for item in node.value:
++            yield from _twice_written_keys(item, done)
++
++
++def _document(path: Path) -> tuple[Any, list[str]]:
++    """The content of clusters.yaml and the keys that it writes twice. A file that is not YAML is a ConfigError that names
++    the file and the line, as every other problem of the file is, instead of PyYAML's own error."""
++    text = path.read_text()
++    try:
++        twice = list(_twice_written_keys(yaml.compose(text, Loader=yaml.SafeLoader), set()))
++        return yaml.safe_load(text), twice
++    except (yaml.YAMLError, ValueError) as exc:    # ValueError: a value that reads as a date and is none, 2026-13-45
++        mark = getattr(exc, "problem_mark", None)
++        where = f"line {mark.line + 1}: " if mark else ""
++        why = getattr(exc, "problem", None) or exc
++        raise ConfigError([f"clusters.yaml: {where}not YAML that can be read: {why}"]) from exc
++
++
+ def load_policies(path: Path, allowed_environments: set[str],
+                   token_defaults: TokenPolicy = TokenPolicy()) -> dict[str, ClusterPolicy]:
+-    """The clusters.yaml entries, each checked: a problem anywhere stops the start with every problem named (ConfigError)."""
+-    items, problems = _entries(yaml.safe_load(path.read_text()))
++    """The clusters.yaml entries, each checked. A problem anywhere stops the start (ConfigError) with every problem of the
++    file's shape named, and the first problem of each entry that has one."""
++    raw, twice = _document(path)
++    items, problems = _entries(raw)
++    problems = twice + problems
+     out: dict[str, ClusterPolicy] = {}
+     seen: set[str] = set()
+     for cid, e in items:
+@@ -332,10 +378,25 @@ def load_policies(path: Path, allowed_environments: set[str],
+         if unknown:
+             problems.append(f"cluster {cid}: unknown keys {unknown}; an entry takes {sorted(CLUSTER_KEYS)}")
+             continue
++        if e.get("clusterId", cid) != cid:
++            # In the mapping form the key is the ID: another clusterId inside the entry would be dropped, silently.
++            problems.append(f"cluster {cid}: clusterId {e['clusterId']!r} is not the key of its entry, {cid!r}: leave it out")
++            continue
+         env = e.get("environment")
+-        if env not in allowed_environments:
++        if not isinstance(env, str) or env not in allowed_environments:      # a list is not hashable: no `in` for it
+             problems.append(f"cluster {cid}: environment {env!r} is not served by this instance")
+             continue
++        writes = e.get("writes", True)
++        if not isinstance(writes, bool):
++            # bool("false") is True: before, a quoted false loaded as a cluster that takes writes.
++            problems.append(f"cluster {cid}: writes must be true or false, without quotes, not {writes!r}")
++            continue
++        labels = {} if e.get("labels") is None else e["labels"]
++        if not isinstance(labels, Mapping) or not all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items()):
++            # GET /api/v1/clusters answers them as text (ClusterView.labels), and a selector compares them with text.
++            problems.append(f"cluster {cid}: labels must be a mapping of text to text, not {labels!r}: put a value such as "
++                            f"false or 1 in quotes")
++            continue
+         if (why := _not_built_problem(cid, e)) is not None:
+             problems.append(f"cluster {cid}: {why}")
+             continue
+@@ -343,7 +404,8 @@ def load_policies(path: Path, allowed_environments: set[str],
+         if size is not None and (why := _size_problem(size)):
+             problems.append(f"cluster {cid}: simulatedCapacity {why}")
+             continue
+-        if (why := _placement_problem(e.get("placement") or {})) is not None:
++        placement = {} if e.get("placement") is None else e["placement"]
++        if (why := _placement_problem(placement)) is not None:
+             problems.append(f"cluster {cid}: placement {why}")
+             continue
+         if e.get("delivery") is not None and e.get("delivery") not in DELIVERY_MODES:
+@@ -361,11 +423,12 @@ def load_policies(path: Path, allowed_environments: set[str],
+         try:
+             tokens = token_defaults.override(e.get("clusterTokens", {}))
+         except ValueError as exc:
+-            raise ConfigError([f"clusters.yaml: {cid}.clusterTokens: {exc}"]) from exc
+-        out[cid] = ClusterPolicy(cluster_id=cid, environment=env, gitops_path=f"clusters/{cid}",
+-                                 writes=bool(e.get("writes", True)), delivery=e.get("delivery"), thanos_url=e.get("thanosUrl"),
+-                                 labels=dict(e.get("labels") or {}), cluster_tokens=tokens,
+-                                 placement=dict(e.get("placement") or {}), simulated_capacity=e.get("simulatedCapacity"))
++            problems.append(f"{cid}.clusterTokens: {exc}")       # named with the others, not instead of them
++            continue
++        out[cid] = ClusterPolicy(cluster_id=cid, environment=env, gitops_path=f"clusters/{cid}", writes=writes,
++                                 delivery=e.get("delivery"), thanos_url=e.get("thanosUrl"), labels=dict(labels),
++                                 cluster_tokens=tokens, placement=dict(placement),
++                                 simulated_capacity=e.get("simulatedCapacity"))
+     if problems:
+         raise ConfigError([f"clusters.yaml: {p}" for p in problems])
+     return out
+diff --git a/cmapi/tests/service/test_clusters_review_772.py b/cmapi/tests/service/test_clusters_review_772.py
+new file mode 100644
+index 0000000..680e589
+--- /dev/null
++++ b/cmapi/tests/service/test_clusters_review_772.py
+@@ -0,0 +1,165 @@
++"""The review of PR #772 (#264): what the clusters.yaml loader still let through, and what it must keep loading.
++
++- `writes: "false"` loaded as a cluster that takes writes: `bool("false")` is True.
++- A key written twice loaded with its last value: PyYAML's `construct_mapping` runs `mapping[key] = value` and says nothing
++  (https://github.com/yaml/pyyaml/blob/6.0.2/lib/yaml/constructor.py#L132-L145), where YAML 1.2.2, 3.2.1.1, has "each of the
++  keys is unique" (https://yaml.org/spec/1.2.2/#3211-nodes; both read 2026-12-01). So a cluster written twice, read-only
++  the first time, loaded as writable.
++- A value of the wrong type stopped the start with a TypeError or a YAML error that named no file, or loaded and failed
++  later: a label that is not text does not fit the response model of GET /api/v1/clusters (`ClusterView.labels`).
++- examples/local/config, the local reference app's folder, no longer loaded as the configuration of the service, which
++  test_git_trust.py reads it as.
++"""
++from __future__ import annotations
++
++import re
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import yaml
++
++from cmapi.core.config import ConfigError
++from cmapi.core.registry import CLUSTER_KEYS, load_policies
++
++ROOT = Path(__file__).resolve().parents[3]
++
++
++def load(tmp_path: Path, source: str) -> dict:
++    path = tmp_path / "clusters.yaml"
++    path.write_text(source)
++    return load_policies(path, {"dev", "prod"})
++
++
++def refused(tmp_path: Path, source: str, *messages: str) -> None:
++    with pytest.raises(ConfigError) as e:
++        load(tmp_path, source)
++    for m in messages:
++        assert m in str(e.value), str(e.value)
++
++
++# ---- a key written twice
++
++@pytest.mark.parametrize("source, message", [
++    # The cluster twice: read-only the first time, and the second, which says nothing of writes, won.
++    ("clusters:\n  CRC: {environment: dev, writes: false}\n  CRC: {environment: dev}\n",
++     "clusters.yaml: line 3: the key 'CRC' is written twice in one mapping"),
++    ("clusters: {CRC: {environment: dev, writes: false, writes: true}}", "line 1: the key 'writes' is written twice"),
++    ("clusters: {CRC: {environment: dev, writes: false}}\nclusters: {}\n", "line 2: the key 'clusters' is written twice"),
++    # Inside an anchored entry that another merges, and with one of the two in quotes.
++    ("clusters:\n  A: &a {environment: dev, writes: false, \"writes\": true}\n  B: {<<: *a}\n",
++     "line 2: the key 'writes' is written twice"),
++])
++def test_a_key_written_twice_is_refused(tmp_path, source, message):
++    refused(tmp_path, source, message)
++
++
++@pytest.mark.parametrize("source, writes", [
++    ("clusters: {A: &base {environment: dev, writes: false}, B: {<<: *base, writes: true}}", {"A": False, "B": True}),
++    ("clusters:\n  A: &a {environment: dev, writes: false}\n  B: &b {<<: *a, writes: true}\n  C: {<<: *b, writes: false}\n",
++     {"A": False, "B": True, "C": False}),
++    ("clusters:\n  A: &a {environment: dev}\n  B: &b {environment: dev, writes: false}\n"
++     "  C: {<<: [*a, *b], labels: {k: v}}\n  D: {<<: *a, labels: &l {<<: {k: v}, k: w}}\n  E: {<<: *a, labels: {<<: *l}}\n",
++     {"A": True, "B": False, "C": False, "D": True, "E": True}),
++])
++def test_a_key_that_a_merge_brings_is_not_a_duplicate(tmp_path, source, writes):
++    """A merge key (`<<`) brings the keys of another mapping, and the entry's own keys override them: one written key."""
++    policies = load(tmp_path, source)
++    assert {cid: p.writes for cid, p in policies.items()} == writes
++    if "D" in policies:
++        assert policies["D"].labels == policies["E"].labels == {"k": "w"}
++
++
++# ---- a value of the wrong type
++
++@pytest.mark.parametrize("fields, message", [
++    ('writes: "false"', "cluster CRC: writes must be true or false, without quotes, not 'false'"),
++    ("writes: 0", "cluster CRC: writes must be true or false"),
++    ("environment: [dev]", "cluster CRC: environment ['dev'] is not served by this instance"),
++    ("labels: 3", "cluster CRC: labels must be a mapping of text to text"),
++    ("labels: {team: [ops]}", "cluster CRC: labels must be a mapping of text to text"),
++    ("labels: {gpu: false}", "cluster CRC: labels must be a mapping of text to text"),
++    ("labels: {1: one}", "cluster CRC: labels must be a mapping of text to text"),
++    ("placement: []", "cluster CRC: placement must be a mapping"),
++    ("placement: false", "cluster CRC: placement must be a mapping"),
++    ("placement: {1: true, typo: true}", "cluster CRC: placement has unknown keys ['1', 'typo']"),
++    ("clusterId: OTHER", "cluster CRC: clusterId 'OTHER' is not the key of its entry, 'CRC'"),
++])
++def test_a_value_of_the_wrong_type_is_refused(tmp_path, fields, message):
++    entry = {"environment": "dev", **yaml.safe_load(fields)}
++    refused(tmp_path, yaml.safe_dump({"clusters": {"CRC": entry}}), message)
++
++
++@pytest.mark.parametrize("key", ["null", "42", "''", "true"])
++def test_a_cluster_id_that_is_not_text_is_refused(tmp_path, key):
++    refused(tmp_path, f"clusters: {{{key}: {{environment: dev}}}}", "a cluster ID is text, and not empty")
++
++
++@pytest.mark.parametrize("source, labels", [
++    ("clusters:\n  CRC:\n    environment: dev\n    labels:\n    placement:\n    metadata:\n    thanosUrl:\n", {}),
++    ("clusters: {CRC: {clusterId: CRC, environment: dev, writes: true, labels: {gpu: 'false'}}}", {"gpu": "false"}),
++])
++def test_what_loaded_before_still_loads(tmp_path, source, labels):
++    """A key with nothing under it is the key left out, as before; and an entry may repeat its own ID."""
++    policy = load(tmp_path, source)["CRC"]
++    assert (policy.writes, policy.placement, policy.labels) == (True, {}, labels)
++
++
++@pytest.mark.parametrize("source", ["{}", "null", "# only a comment\n"])
++def test_a_document_with_nothing_in_it_has_no_cluster(tmp_path, source):
++    """As the empty file: a cluster without an entry is read-only (ClusterRegistry.writable), so nothing gains writes."""
++    assert load(tmp_path, source) == {}
++
++
++# ---- a file that is not YAML
++
++@pytest.mark.parametrize("source, message", [
++    ("clusters: [", "clusters.yaml: line 1: not YAML that can be read: expected the node content"),
++    ("clusters:\n\tCRC: {}\n", "clusters.yaml: line 2: not YAML that can be read"),
++    ("clusters: {[a, b]: {}}", "clusters.yaml: line 1: not YAML that can be read: found unhashable key"),
++    ("clusters: {}\n---\nclusters: {}\n", "clusters.yaml: line 2: not YAML that can be read"),
++    ("clusters: {CRC: {environment: dev, labels: {day: 2026-13-45}}}", "clusters.yaml: not YAML that can be read"),
++])
++def test_a_file_that_is_not_yaml_is_a_config_error(tmp_path, source, message):
++    refused(tmp_path, source, message)
++
++
++def test_a_token_problem_is_named_with_the_others(tmp_path):
++    """Before, a clusterTokens problem was raised alone, and the problems found before it were dropped."""
++    refused(tmp_path, "clusters:\n  A: {environment: dev, gitopsPath: elsewhere}\n  B: {environment: dev, clusterTokens: "
++                      "{duration: wrong}}\n  C: {environment: dev, delivery: push}\n",
++            "cluster A: gitopsPath", "clusters.yaml: B.clusterTokens", "cluster C: delivery")
++
++
++# ---- the local reference app's folder, and the documents
++
++def test_the_local_folder_loads_as_shipped():
++    """test_git_trust.py hands examples/local/config to build_context, so its clusters.yaml is one that the service loads."""
++    policies = load_policies(ROOT / "examples/local/config/clusters.yaml", {"dev", "rnd"})
++    assert policies["OCP_LOCAL"].simulated_capacity == {"cpu": 64, "memory": "256Gi"}
++
++
++@pytest.mark.parametrize("environment", ["dev", "rnd"])
++def test_the_local_capacity_keeps_its_size_and_thresholds(monkeypatch, environment):
++    """64 CPUs at an overcommit of 2.0 is 128, and the warning starts at 0.85 of it, 108.8: as before the two keys moved
++    to capacity.yaml, for each environment that the local instance serves."""
++    monkeypatch.syspath_prepend(str(ROOT / "examples/local"))
++    from adapters import SimulatedCapacity
++
++    capacity = SimulatedCapacity(str(ROOT / "examples/local/config/clusters.yaml"),
++                                 SimpleNamespace(managed_namespaces=lambda: []))
++    for cpu, status in [(100, "fits"), (108.8, "warn"), (128, "warn"), (129, "exceeded")]:
++        assert capacity.check("OCP_LOCAL", environment, cpu, 0).status == status, cpu
++
++
++def test_the_configuration_reference_lists_every_key_of_an_entry():
++    """docs/18 says that a key which is not in its table stops the start, so the table is the loader's set."""
++    reference = (ROOT / "docs/18-configuration.md").read_text().split("Each cluster has:")[1]
++    table = reference.split("`capacity.yaml` keys")[0]
++    assert set(re.findall(r"^\| `(\w+)` \|", table, re.M)) == CLUSTER_KEYS
++
++
++def test_the_token_renewal_guide_example_loads(tmp_path):
++    guide = (ROOT / "docs/20-cluster-token-renewal.md").read_text()
++    source = guide.split("# clusters.yaml, one cluster\n")[1].split("```")[0]
++    assert load(tmp_path, source)["OCP_GF15"].cluster_tokens.duration == 3600
+diff --git a/cmapi/tests/service/test_ob3_capacity_302.py b/cmapi/tests/service/test_ob3_capacity_302.py
+index 96495d9..f34b5d5 100644
+--- a/cmapi/tests/service/test_ob3_capacity_302.py
++++ b/cmapi/tests/service/test_ob3_capacity_302.py
+@@ -88,12 +88,7 @@ def test_the_example_and_deployed_capacity_and_clusters_files_still_load(tmp_pat
+         f = tmp_path / f"{env}-clusters.yaml"
+         f.write_text(cm["data"]["clusters.yaml"])
+         assert load_policies(f, {"dev", "rnd"})
+-    # The local reference app's file (examples/local/app.py, adapters.py) also holds its own capacity keys, overcommit and
+-    # targets, which cmapi reads from capacity.yaml and refuses in its clusters.yaml (#264): its clusters still load.
+-    local = yaml.safe_load((ROOT / "examples/local/config/clusters.yaml").read_text())
+-    f = tmp_path / "local-clusters.yaml"
+-    f.write_text(yaml.safe_dump({"clusters": local["clusters"]}))
+-    assert load_policies(f, {"dev", "rnd"})
++    assert load_policies(ROOT / "examples/local/config/clusters.yaml", {"dev", "rnd"})
+     assert load_policies(ROOT / "examples/config/clusters.yaml", {"prod"})
+ 
+ 
+diff --git a/docs/02-technical-design-v2.md b/docs/02-technical-design-v2.md
+index 02f0eaf..03432b6 100644
+--- a/docs/02-technical-design-v2.md
++++ b/docs/02-technical-design-v2.md
+@@ -742,6 +742,8 @@ An imported cluster with no clusters.yaml entry is read-only: reads work, and wr
+ 
+ ```yaml
+ # config/clusters.yaml: policy and classification per cluster; connections come from imports
++# (the design's shape. Built, #264: the entries sit under the one key clusters, and syncSignal notify (#767) and a
++# non-empty metadata (#768) stop the start. examples/config/clusters.yaml is this cluster in the shape that loads)
+ - clusterId: OCP_GF1
+   environment: prod
+   gitopsPath: clusters/OCP_GF1
+@@ -2576,7 +2578,7 @@ cmapi runs fully with no Argo Workflows, no Argo Events and no Argo CD Notificat
+ 
+ Argo CD Notifications ships with OpenShift GitOps, so it is the cheapest to switch on, but it is still switched on per cluster.
+ 
+-**Configuration.** One file, read at startup and on /admin/reload. A cluster's entry in clusters.yaml can override the sync signal, so notifications roll out one cluster at a time.
++**Configuration.** One file, read at startup and on /admin/reload. A cluster's entry in clusters.yaml can override the sync signal, so notifications roll out one cluster at a time. *Not built (#767): an entry takes only `poll`, and another value stops the start (#264).*
+ 
+ ```yaml
+ # config/integrations.yaml
+diff --git a/docs/18-configuration.md b/docs/18-configuration.md
+index 8f34cb9..133f111 100644
+--- a/docs/18-configuration.md
++++ b/docs/18-configuration.md
+@@ -977,18 +977,19 @@ A duration is a number with `s`, `m` or `h`, or a whole number of seconds (`_sec
+ 
+ ## `clusters.yaml` and `capacity.yaml`
+ 
+-`clusters.yaml` has one key, `clusters`: a list of entries, or a mapping of cluster ID to entry (`load_policies`, `core/registry.py`). An empty file, or `clusters:` with nothing under it, has no cluster. Anything else stops the start with a `ConfigError` that names each problem (#264): the list or the mapping at the top level, another top-level key (such as `overcommit`, which `capacity.yaml` holds), an entry that is not a mapping, a list entry with no `clusterId`, a cluster named twice, and a key of an entry that is not in the table below. Before #264 a mapping at the top level gave no cluster, silently, a list stopped the start with an `AttributeError`, and a misspelt key loaded as an entry without it. As the Kubernetes API server's strict field validation "rejects the request with a 400 Bad Request error when it detects any unknown or duplicate fields" ([API concepts, Field validation](https://kubernetes.io/docs/reference/using-api/api-concepts/#field-validation), read 2026-12-01), cmapi refuses a value it would drop. Each cluster has:
++`clusters.yaml` has one key, `clusters`: a list of entries, or a mapping of cluster ID to entry (`load_policies`, `core/registry.py`). An empty file, or `clusters:` with nothing under it, has no cluster. Anything else stops the start with a `ConfigError` that names each problem (#264): the list or the mapping at the top level, another top-level key (such as `overcommit`, which `capacity.yaml` holds), an entry that is not a mapping, a list entry with no `clusterId`, a cluster ID that is not text, a cluster named twice, a key written twice in one mapping (PyYAML would keep the last one, silently), a file that is not YAML, and a key of an entry that is not in the table below. Every problem of the file's shape is named, and the first problem of each entry that has one. Before #264 a mapping at the top level gave no cluster, silently, a list stopped the start with an `AttributeError`, and a misspelt key loaded as an entry without it. As the Kubernetes API server's strict field validation "rejects the request with a 400 Bad Request error when it detects any unknown or duplicate fields" ([API concepts, Field validation](https://kubernetes.io/docs/reference/using-api/api-concepts/#field-validation), read 2026-12-01), cmapi refuses a value it would drop. Each cluster has:
+ 
+ | Key | Type | Default | Meaning |
+ |---|---|---|---|
+ | `clusterId` | text | None | The ID, in the list form |
+ | `environment` | text | None. Needed | An environment that the instance serves. Another value stops the start (`load_policies`), before imports are checked. The import Secret does not supply an environment |
++| `clusterTokens` | mapping | `instance.clusterTokens` | `duration`, and `renewBefore` or `renewBeforePercentage`, for this cluster's import token; it inherits what it does not set ("Cluster import token lifetime" above, docs/20). Another key or value stops the start |
+ | `gitopsPath` | text | `clusters/<clusterId>` | Shown in `GET /api/v1/clusters`. The folder is always `clusters/<clusterId>/namespaces/<namespace>/` (`folder`, `core/render/manifests.py`), so any other value stops the start (#264); another folder is #766 |
+-| `writes` | boolean | `true` | `false` makes the cluster read only |
++| `writes` | boolean | `true` | `false` makes the cluster read only. A value that is not a boolean stops the start: a quoted `"false"` is text, and it loaded as `true` before #264's review |
+ | `syncSignal` | `poll` | `poll` | The worker polls each merged request (`jobs/watch_sync.py`), so `poll` is the only value; `notify` and any other stop the start (#264). `notify` for one cluster is #767 |
+ | `delivery` | `gitops`, `argocd` or `apply` | The `delivery.mode` of `integrations.yaml` | The delivery mode of this cluster (`jobs/watch_sync.py`). Another value stops the start (`load_policies`) |
+ | `thanosUrl` | text | None | The Thanos Querier of the cluster, read when `capacity.yaml` `usage.source` is `thanos`. Without it, the host of the Route `thanos-querier` in `openshift-monitoring` (`capacity/thanos.py`, #310). An https URL with a host and no userinfo, because the reader's token goes to it; another value stops the start. It is verified with the cluster's own trust mode, as the Route is |
+-| `labels` | mapping | `{}` | Labels that `match.clusterSelector` reads. `GET /api/v1/clusters` shows them |
++| `labels` | mapping of text to text | `{}` | Labels that `match.clusterSelector` reads. `GET /api/v1/clusters` shows them. A key or a value that is not text stops the start: put a value such as `false` or `1` in quotes |
+ | `metadata` | mapping | `{}` | Not built: no code reads a cluster's region, zones, datacenter, provider or labels from it, so a non-empty mapping stops the start (#264). Use `labels` for what `match.clusterSelector` reads. The cluster label set of docs/02, "Cluster metadata", is #768 |
+ | `placement` | mapping | `{}` | Read by placement (#21): `enabled` (true or false, default true: false excludes the cluster as `placement-disabled`), `maxNamespaces` (1 or more: the cluster is excluded once it has that many managed namespaces), `weight` (0 to 2, default 1: multiplies its score) and `overcommit` (`cpu`, `memory`, each above 0: overrides the environment's for this cluster in the plan's capacity check, the Capacity tab and placement alike). Another key or value stops the start (`load_policies`) |
+ | `simulatedCapacity` | mapping with `cpu` and `memory` | None | The size of the cluster for the built-in capacity check, which counts the hard `requests.cpu` and `requests.memory` (or `cpu` and `memory`, the same resources; the smaller when a quota has both) of the ResourceQuotas labelled `cmapi.net/managed: "true"`: in each namespace the smallest unscoped one, never their sum, and no scoped quota (`scopes` or `scopeSelector`), since a scoped quota bounds only the pods of its scope (#302, docs/16). Without it, or while those quotas are not known (#393), the capacity answer is `unknown`, so the guard `capacity` stops each auto-approval of a create or a change. The Capacity tab measures against it when it is set, labelled "simulated", with the nodes' allocatable beside it; without it, against the allocatable (the owner, 2026-11-18). Both `cpu` and `memory` are needed, each a Kubernetes quantity above 0; another value stops the start (`load_policies`) |
+diff --git a/docs/20-cluster-token-renewal.md b/docs/20-cluster-token-renewal.md
+index 9bcc90e..7cd2a7f 100644
+--- a/docs/20-cluster-token-renewal.md
++++ b/docs/20-cluster-token-renewal.md
+@@ -104,9 +104,13 @@ duration 20 min, 20 % -> window 4 min  -> 16 min, but the floor is exp - 10 min
+ ```yaml
+ instance:
+   clusterTokens: {duration: 7d, renewBeforePercentage: 20}   # the default when the key is absent
++```
++
++```yaml
+ # clusters.yaml, one cluster
+ clusters:
+-  - id: OCP_GF15
++  - clusterId: OCP_GF15
++    environment: prod
+     clusterTokens: {duration: 1h, renewBefore: 15m}
+ ```
+ 
+diff --git a/docs/21-usage-from-thanos.md b/docs/21-usage-from-thanos.md
+index 7a80dde..ae63889 100644
+--- a/docs/21-usage-from-thanos.md
++++ b/docs/21-usage-from-thanos.md
+@@ -46,7 +46,7 @@ NOT YET PROVEN LIVE: CRC run 45 (since #726 and #734 merged, nothing has run on
+   client) reads the Route again and a dropped one is forgotten (`:35-36`). A Route that cannot be read, or that has no host,
+   makes the usage unavailable, with the cause (`:46-52`).
+ - **A `thanosUrl` in `clusters.yaml` overrides the Route** (`:39-40`), and then the Route is neither read nor reviewed
+-  (`cmapi/src/cmapi/core/registry.py:703`). `docs/18-configuration.md` ("thanosUrl") says what the value must be: an https
++  (`cmapi/src/cmapi/core/registry.py:766`). `docs/18-configuration.md` ("thanosUrl") says what the value must be: an https
+   URL with a host and no user information, because the reader's token goes to it.
+ - **Each call is one instant query**, `GET /api/v1/query`, with `partial_response=false`, `dedup=true` and a `timeout`
+   parameter equal to the caller's own (`cmapi/src/cmapi/capacity/thanos.py:79-80`). The live timeout is 10 seconds for a plan
+@@ -115,7 +115,7 @@ from the file. The file also creates the Namespace `cmapi-system` and the Servic
+ 
+ | Rule | API group and resources | Verbs | Why cmapi needs it |
+ |---|---|---|---|
+-| 1 (`examples/baseline/cmapi-reader-rbac.yaml:23-25`) | core: `namespaces`, `nodes`, `resourcequotas`, `limitranges`, `serviceaccounts` | get, list, watch | Namespaces, ResourceQuotas and LimitRanges are the kinds `WatchCache` watches (`cmapi/src/cmapi/core/clients/kube.py:402`), and check 6 lists Namespaces (`cmapi/src/cmapi/core/registry.py:678`). `NodeCache` watches Nodes (`cmapi/src/cmapi/core/clients/nodes.py:33`, `:114`). The adoption plan lists a namespace's ServiceAccounts to count what stays unmanaged: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:670-680`), over `UNADOPTED_KINDS` (`cmapi/src/cmapi/core/adoption.py:43`) |
++| 1 (`examples/baseline/cmapi-reader-rbac.yaml:23-25`) | core: `namespaces`, `nodes`, `resourcequotas`, `limitranges`, `serviceaccounts` | get, list, watch | Namespaces, ResourceQuotas and LimitRanges are the kinds `WatchCache` watches (`cmapi/src/cmapi/core/clients/kube.py:402`), and check 6 lists Namespaces (`cmapi/src/cmapi/core/registry.py:741`). `NodeCache` watches Nodes (`cmapi/src/cmapi/core/clients/nodes.py:33`, `:114`). The adoption plan lists a namespace's ServiceAccounts to count what stays unmanaged: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:670-680`), over `UNADOPTED_KINDS` (`cmapi/src/cmapi/core/adoption.py:43`) |
+ | 2 (`examples/baseline/cmapi-reader-rbac.yaml:26-28`) | core: `pods`, `persistentvolumeclaims` | list | The delete thresholds count a namespace's pods and PVCs: `Pipeline.workload_counts` (`cmapi/src/cmapi/core/pipeline.py:256-262`) |
+ | 3 (`examples/baseline/cmapi-reader-rbac.yaml:29-31`) | `rbac.authorization.k8s.io`: `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | get, list, watch | The adoption plan lists a namespace's RoleBindings in the same count: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:670-680`). No code reads the other three today |
+ | 4 (`examples/baseline/cmapi-reader-rbac.yaml:32-34`) | `security.openshift.io`: `securitycontextconstraints` | get, list, watch | No code reads it today |
+@@ -173,12 +173,12 @@ calls, and is not the baseline:
+ ## Checked at onboarding
+ 
+ With `usage.source: thanos`, the registry builds its import check with the usage grants on
+-(`cmapi/src/cmapi/capacity/usage.py:307-327`, `cmapi/src/cmapi/core/registry.py:616`). After the six checks pass, the
+-cluster's import check runs `ClusterRegistry._usage_grants` (`cmapi/src/cmapi/core/registry.py:689-717`):
++(`cmapi/src/cmapi/capacity/usage.py:307-327`, `cmapi/src/cmapi/core/registry.py:679`). After the six checks pass, the
++cluster's import check runs `ClusterRegistry._usage_grants` (`cmapi/src/cmapi/core/registry.py:752-780`):
+ 
+ 1. **Discovery** of `monitoring.coreos.com/v1` (`cmapi/src/cmapi/core/clients/kube.py:300-306`).
+ 2. **One LocalSubjectAccessReview per grant**, in `openshift-monitoring`: `get` on the Route `thanos-querier` (skipped with a
+-   `thanosUrl`), and `get` on `prometheuses/api` `k8s` (`cmapi/src/cmapi/core/registry.py:60-68`, `:703`). Each names the
++   `thanosUrl`), and `get` on `prometheuses/api` `k8s` (`cmapi/src/cmapi/core/registry.py:60-68`, `:766`). Each names the
+    user `system:serviceaccount:cmapi-system:cmapi-reader` with the groups `system:serviceaccounts` and
+    `system:serviceaccounts:cmapi-system`, and never `system:authenticated` (`:70-72`). The API server judges a review's user
+    and groups as written, so a grant to every user, such as CRC's `cluster-monitoring-view` binding of another project,
+@@ -189,13 +189,13 @@ The outcomes:
+ 
+ | Outcome | Finding | The cluster | Fix text |
+ |---|---|---|---|
+-| A grant is missing | `usage: missing grant in openshift-monitoring: <grant and its baseline objects>` (`cmapi/src/cmapi/core/registry.py:711`) | stays `connected`; its usage is unavailable; Thanos is not queried | "Apply the reader's openshift-monitoring grants of examples/baseline/cmapi-reader-rbac.yaml on the cluster; until then its usage is unavailable." (`:76-77`, `:146`) |
+-| The review itself is refused (403) | `usage: the reader's grants could not be checked: missing grant in openshift-monitoring: create localsubjectaccessreviews (Role and RoleBinding cmapi-reader-grant-check)` (`:712-714`) | the same | the same: a grant that cannot be checked is not taken as held |
+-| The review is inconclusive: an error, or an `evaluationError` with no allow | `usage: the reader's grants could not be checked: ...` (`:708-709`, `:715-716`) | the same | "Check the cluster's API server and its authorizers; the next import check, or :probe, asks again." (`:143-145`); the next check retries, and a `:probe` rechecks (`cmapi/src/cmapi/core/registry.py:845-851`) |
+-| No monitoring (kind) | `usage: the cluster serves no monitoring.coreos.com/v1, so it has no OpenShift monitoring` (`:75`, `:699-700`) | the same | "No grant can fix this: the cluster has no OpenShift monitoring, so its usage stays unavailable." (`:141-142`) |
++| A grant is missing | `usage: missing grant in openshift-monitoring: <grant and its baseline objects>` (`cmapi/src/cmapi/core/registry.py:774`) | stays `connected`; its usage is unavailable; Thanos is not queried | "Apply the reader's openshift-monitoring grants of examples/baseline/cmapi-reader-rbac.yaml on the cluster; until then its usage is unavailable." (`:76-77`, `:146`) |
++| The review itself is refused (403) | `usage: the reader's grants could not be checked: missing grant in openshift-monitoring: create localsubjectaccessreviews (Role and RoleBinding cmapi-reader-grant-check)` (`:775-777`) | the same | the same: a grant that cannot be checked is not taken as held |
++| The review is inconclusive: an error, or an `evaluationError` with no allow | `usage: the reader's grants could not be checked: ...` (`:771-772`, `:778-779`) | the same | "Check the cluster's API server and its authorizers; the next import check, or :probe, asks again." (`:143-145`); the next check retries, and a `:probe` rechecks (`cmapi/src/cmapi/core/registry.py:908-914`) |
++| No monitoring (kind) | `usage: the cluster serves no monitoring.coreos.com/v1, so it has no OpenShift monitoring` (`:75`, `:762-763`) | the same | "No grant can fix this: the cluster has no OpenShift monitoring, so its usage stays unavailable." (`:141-142`) |
+ 
+ The registry publishes a cluster's new client and the findings of its own check together, under its lock, so no query uses
+-a client whose grants were not yet checked (`cmapi/src/cmapi/core/registry.py:622-628`). The findings are redacted before
++a client whose grants were not yet checked (`cmapi/src/cmapi/core/registry.py:685-691`). The findings are redacted before
+ they are kept. While any finding stands, `ThanosQuerier.query` refuses before it reads the Route or sends a request
+ (`cmapi/src/cmapi/capacity/thanos.py:66-77`, `:94-98`). With `usage.source: none` (the default) the check is not made
+ (`cmapi/src/cmapi/capacity/usage.py:323-324`).
+diff --git a/docs/citations.lock.json b/docs/citations.lock.json
+index a978da5..eb87cd4 100644
+--- a/docs/citations.lock.json
++++ b/docs/citations.lock.json
+@@ -1605,10 +1605,10 @@
+   "QUERY_READ = ({\"verb\": \"get\", \"group\": \"monitoring.coreos.com\", \"resource\": \"prometheuses\", \"subresource\": \"api\", \"name\": \"k8s\"},",
+   "              \"get on prometheuses/api k8s (RoleBinding cmapi-reader-metrics-api of Role cluster-monitoring-metrics-api)\")"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|616-616": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|679-679": [
+   "            usage = self._usage_grants(client, st.policy) if self.usage_grants else []"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|622-628": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|685-691": [
+   "                cache = WatchCache(client, admit=ledger.admit, dropped=ledger.dropped)",
+   "                with self._lock:",
+   "                    # Together, under the lock `quota_watch` reads them under: a read never pairs one cache with another's ledger.",
+@@ -1617,10 +1617,18 @@
+   "                    forms = _diagnostic_forms(secret)",
+   "                    st.usage_findings = [redact(f, forms) for f in usage]"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|678-678": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|70-72": [
++  "# The reader's groups as a ServiceAccount, without system:authenticated: a grant to every user (on CRC, another project's",
++  "# ClusterRoleBinding of cluster-monitoring-view) is not cmapi's and must not hide a missing one of its own (#724).",
++  "READER_GROUPS = [\"system:serviceaccounts\", \"system:serviceaccounts:cmapi-system\"]"
++ ],
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|741-741": [
+   "            client.list(\"Namespace\")"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|689-717": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|75-75": [
++  "USAGE_NO_MONITORING = USAGE_FINDING + \"the cluster serves no monitoring.coreos.com/v1, so it has no OpenShift monitoring\""
++ ],
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|752-780": [
+   "    def _usage_grants(client: KubeClient, policy: ClusterPolicy | None) -> list[str]:",
+   "        \"\"\"The findings of the reader's own grants for the cluster's Thanos Querier, [] when it holds them (#724).",
+   "",
+@@ -1651,42 +1659,34 @@
+   "            return [USAGE_UNCHECKED + str(exc)[:200]]",
+   "        return missing"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|699-700": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|76-77": [
++  "USAGE_FIX = (\"Apply the reader's openshift-monitoring grants of examples/baseline/cmapi-reader-rbac.yaml on the cluster; until \"",
++  "             \"then its usage is unavailable.\")"
++ ],
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|762-763": [
+   "            if not client.served(\"monitoring.coreos.com/v1\"):",
+   "                return [USAGE_NO_MONITORING]"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|70-72": [
+-  "# The reader's groups as a ServiceAccount, without system:authenticated: a grant to every user (on CRC, another project's",
+-  "# ClusterRoleBinding of cluster-monitoring-view) is not cmapi's and must not hide a missing one of its own (#724).",
+-  "READER_GROUPS = [\"system:serviceaccounts\", \"system:serviceaccounts:cmapi-system\"]"
+- ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|703-703": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|766-766": [
+   "        reads = [QUERY_READ] if policy and policy.thanos_url else [ROUTE_READ, QUERY_READ]"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|708-709": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|771-772": [
+   "                if allowed is None:          # the authorizer failed to decide: not a missing grant",
+   "                    return [USAGE_UNCHECKED + \"the API server reported an authorization evaluation error\"]"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|711-711": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|774-774": [
+   "                    missing.append(f\"{USAGE_FINDING}missing grant in {MONITORING_NAMESPACE}: {grant}\")"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|712-714": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|775-777": [
+   "        except KubeError as exc:",
+   "            cause = f\"missing grant in {MONITORING_NAMESPACE}: {GRANT_CHECK}\" if exc.status == 403 else str(exc)[:200]",
+   "            return [USAGE_UNCHECKED + cause]"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|715-716": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|778-779": [
+   "        except (ClusterUnreachable, BadResponse) as exc:",
+   "            return [USAGE_UNCHECKED + str(exc)[:200]]"
+  ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|75-75": [
+-  "USAGE_NO_MONITORING = USAGE_FINDING + \"the cluster serves no monitoring.coreos.com/v1, so it has no OpenShift monitoring\""
+- ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|76-77": [
+-  "USAGE_FIX = (\"Apply the reader's openshift-monitoring grants of examples/baseline/cmapi-reader-rbac.yaml on the cluster; until \"",
+-  "             \"then its usage is unavailable.\")"
+- ],
+- "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|845-851": [
++ "docs/21-usage-from-thanos.md|cmapi/src/cmapi/core/registry.py|908-914": [
+   "    def probe(self, cluster_id: str) -> dict[str, Any]:",
+   "        \"\"\"Recheck this cluster's held import and publish its normal diagnostics before releasing the relist lock.\"\"\"",
+   "        with self._refresh_lock:",
+diff --git a/examples/local/INSTALL.md b/examples/local/INSTALL.md
+index 0434036..eb0fb2e 100644
+--- a/examples/local/INSTALL.md
++++ b/examples/local/INSTALL.md
+@@ -418,6 +418,7 @@ The instance itself is configured in `config/`:
+ | `authz-roles.yaml` | Which Keycloak roles grant which permissions, optionally limited to some environments |
+ | `metadata-keys.yaml` | Label and annotation rules, `emailDomains` |
+ | `clusters.yaml` | `OCP_LOCAL` and its simulated size for capacity |
++| `capacity.yaml` | The overcommit and the warning threshold of the simulated capacity, for each environment |
+ 
+ The API docs at http://localhost:8000/docs list every endpoint. Click **Authorize** and paste a
+ token from section 5:
+@@ -613,7 +614,7 @@ docker rm -f cmapi-keycloak
+ | CI | kubeconform and the Kyverno CLI, run by the API itself | The Git host's CI |
+ | Argo CD | A stand-in in the API's worker: server-side apply of the merged folder, confirmed by a read; deletes wait for an operator's prune confirmation | Argo CD with `Prune=confirm` |
+ | Cluster | k3s, kind or yours | OpenShift, one cmapi-reader per cluster |
+-| Capacity | Simulated from `config/clusters.yaml` | cmapi-capacity with Thanos snapshots |
++| Capacity | Simulated from `config/clusters.yaml` and `config/capacity.yaml` | cmapi-capacity with Thanos snapshots |
+ | Request store | In memory (lost on restart) | PostgreSQL |
+ 
+ What has been verified, and where:
+diff --git a/examples/local/README.md b/examples/local/README.md
+index 8bdda59..49b9df3 100644
+--- a/examples/local/README.md
++++ b/examples/local/README.md
+@@ -26,7 +26,7 @@ CLUSTER=existing ./run.sh        # the cluster your kubeconfig points at
+ | CI | kubeconform (strict), the Kyverno 1.16 CLI, and the cmapi plan-hash check | Git host CI |
+ | Cluster | k3s v1.31, kind (Kubernetes v1.31.4) or any cluster, through `kubectl` and a kubeconfig | OpenShift |
+ | Argo CD | A stand-in in the worker: server-side apply of the merged folder, confirmed by a read; deletes wait in `awaiting_prune` until an operator confirms | Argo CD, `Prune=confirm` |
+-| Capacity | Simulated from `config/clusters.yaml` | cmapi-capacity and Thanos |
++| Capacity | Simulated from `config/clusters.yaml` and `config/capacity.yaml` | cmapi-capacity and Thanos |
+ | Store | In memory | PostgreSQL |
+ | Dry run | `?dryRun=true` on a create or a change returns the plan and records nothing; every other write answers any `dryRun` with 400 `dry-run-not-supported` | The same rule (#606, PR #607), where a delete and the three expiry calls also preview (#602) |
+ 
+diff --git a/examples/local/adapters.py b/examples/local/adapters.py
+index d7b0abe..8212972 100644
+--- a/examples/local/adapters.py
++++ b/examples/local/adapters.py
+@@ -19,6 +19,7 @@ from typing import Any, Mapping
+ 
+ import yaml
+ 
++from cmapi.core.capacity import CapacitySettings
+ from cmapi.core.ports import CapacityResult, Finding, PrRef
+ from cmapi.core.tiers import qty
+ 
+@@ -204,19 +205,21 @@ class KubeCluster:
+ 
+ class SimulatedCapacity:
+     def __init__(self, clusters_yaml: str, cluster: KubeCluster):
+-        cfg = yaml.safe_load(Path(clusters_yaml).read_text())
+-        self.clusters, self.over, self.targets = cfg["clusters"], cfg["overcommit"], cfg["targets"]["commitment"]
++        path = Path(clusters_yaml)
++        self.clusters = yaml.safe_load(path.read_text())["clusters"]
++        self.capacity = CapacitySettings(yaml.safe_load(path.with_name("capacity.yaml").read_text()))
+         self.k = cluster
+ 
+     def check(self, cluster_id: str, environment: str, cpu_delta: float, memory_delta: float) -> CapacityResult:
+         size = self.clusters[cluster_id]["simulatedCapacity"]
+         committed_cpu = sum(qty(r["cpu"][1] or "0") for r in self.k.managed_namespaces())
+         committed_mem = sum(qty(r["memory"][1] or "0") for r in self.k.managed_namespaces())
+-        cap_cpu = qty(size["cpu"]) * Decimal(str(self.over["cpu"]))
+-        cap_mem = qty(size["memory"]) * Decimal(str(self.over["memory"]))
++        settings = self.capacity.env(environment)
++        cap_cpu = qty(size["cpu"]) * settings.overcommit["cpu"]
++        cap_mem = qty(size["memory"]) * settings.overcommit["memory"]
+         ratios = {"cpu": (committed_cpu + Decimal(str(cpu_delta))) / cap_cpu,
+                   "memory": (committed_mem + Decimal(str(memory_delta))) / cap_mem}
+         worst = max(ratios, key=ratios.get)
+         r = float(ratios[worst])
+-        status = "exceeded" if r > 1 else "warn" if r >= self.targets["warn"] else "fits"
++        status = "exceeded" if r > 1 else "warn" if r >= float(settings.warn) else "fits"
+         return CapacityResult(status, True, worst, {k: round(float(v), 3) for k, v in ratios.items()})
+diff --git a/examples/local/config/capacity.yaml b/examples/local/config/capacity.yaml
+new file mode 100644
+index 0000000..debd795
+--- /dev/null
++++ b/examples/local/config/capacity.yaml
+@@ -0,0 +1,8 @@
++# The local overcommit and thresholds, in cmapi's own capacity.yaml (docs/18). They sat in clusters.yaml, which holds only
++# `clusters` (#264). Both environments that this instance serves have the same values, as before.
++overcommit:
++  rnd: {cpu: 2.0, memory: 1.25}
++  dev: {cpu: 2.0, memory: 1.25}
++targets:
++  rnd: {commitment: {warn: 0.85, critical: 0.95}}
++  dev: {commitment: {warn: 0.85, critical: 0.95}}
+diff --git a/examples/local/config/clusters.yaml b/examples/local/config/clusters.yaml
+index caf80a4..24f2806 100644
+--- a/examples/local/config/clusters.yaml
++++ b/examples/local/config/clusters.yaml
+@@ -6,5 +6,3 @@ clusters:
+     gitopsPath: clusters/OCP_LOCAL
+     labels: {region: us-central}
+     simulatedCapacity: {cpu: 64, memory: 256Gi}
+-overcommit: {cpu: 2.0, memory: 1.25}
+-targets: {commitment: {warn: 0.85, critical: 0.95}}

@@ -104,9 +104,13 @@ duration 20 min, 20 % -> window 4 min  -> 16 min, but the floor is exp - 10 min 
 ```yaml
 instance:
   clusterTokens: {duration: 7d, renewBeforePercentage: 20}   # the default when the key is absent
+```
+
+```yaml
 # clusters.yaml, one cluster
 clusters:
-  - id: OCP_GF15
+  - clusterId: OCP_GF15
+    environment: prod
     clusterTokens: {duration: 1h, renewBefore: 15m}
 ```
 
