@@ -33,7 +33,7 @@ from cmapi.core.git.oplog import Op
 from cmapi.core.lifecycle import Event as E, State as S
 from cmapi.core.observability import MERGE_CONFLICTS
 from cmapi.core.render.manifests import folder
-from cmapi.core.sync import ApplyDelivery, PruneRefused, confirmed_by_read
+from cmapi.core.sync import ApplyDelivery, ApplyRefused, PruneRefused, confirmed_by_read, scoped_documents
 from cmapi.jobs.delivery import (ADOPTION_STALE, APPLY_STARTED, adoption_stored, adoption_writes, apply_started, end_adoption,
                                  end_pr, mark_apply_started, mode_of, planned, pr_of, request_context)
 
@@ -106,6 +106,8 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
             if live is not None and not _managed(live):
                 return _stop(ctx, repo, jobs, row, job, f"{row.namespace} exists on the cluster and cmapi does not manage it; nothing applied",
                              started)
+        # A document outside the request's namespace is refused before apply_started, so the PR ends with nothing applied (#756).
+        scoped_documents(writes, row.namespace)
         if not started:
             if not mark_apply_started(ctx, row.request_id, head):
                 jobs.done(job)                   # a :cancel won the row first: nothing applied
@@ -113,14 +115,14 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
             started = True
         jobs.fence()
         with Op("apply", head_sha=head) as op:
-            n = d.apply_folder(writes)
+            n = d.apply_folder(writes, row.namespace)
             pruned = d.prune_objects(row.namespace, files, previous)
             cache = _reader_cache(ctx, row.cluster_id)
             ok, why = confirmed_by_read(_live(cache), row.namespace, files, previous, **_rules(ctx))
             op.set(objects=n, pruned=pruned, confirmed=ok, reason=why)
         if not ok:
             raise _NotYet(why)
-    except PruneRefused as exc:                          # the plan is applied and nothing was deleted: waiting cannot fix it
+    except (ApplyRefused, PruneRefused) as exc:          # nothing written, or applied and nothing deleted: waiting cannot fix it
         return _stop(ctx, repo, jobs, row, job, str(exc), started)
     except KubeError as exc:
         if exc.status == 409 and adoption_stored(row) is not None:   # a precondition of adoption_writes

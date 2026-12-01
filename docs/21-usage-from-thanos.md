@@ -55,7 +55,7 @@ NOT YET PROVEN LIVE: CRC run 45 (since #726 and #734 merged, nothing has run on 
   `success`, any `warnings`, a result that is not an instant vector and a vector member of another shape
   (`cmapi/src/cmapi/capacity/thanos.py:101-126`). This is `docs/03-usage-analysis.md`, "Accuracy rules": "Missing is not
   zero". A body of more than 8 MiB or an answer that outlasts the timeout is refused too
-  (`cmapi/src/cmapi/core/clients/kube.py:175-180`).
+  (`cmapi/src/cmapi/core/clients/kube.py:176-181`).
 - **There is no central copy, no federation and no agent.** The hub queries each cluster directly, and no component of cmapi
   runs on a managed cluster. The hub must reach each cluster's router over HTTPS. Where it cannot, set `thanosUrl` to an
   address it can reach; otherwise the cluster's usage is unavailable.
@@ -63,17 +63,17 @@ NOT YET PROVEN LIVE: CRC run 45 (since #726 and #734 merged, nothing has run on 
 ## Who it connects as
 
 - **The cluster's `cmapi-reader` token, from the import.** `monitoring_get` sends the same `Authorization` header as the
-  cluster's API client (`cmapi/src/cmapi/core/clients/kube.py:169`), in a client of its own, made on the first query and
-  closed with the cluster's client (`:124-126`, `:139-144`). The Route has its own host, so the API server's
-  `tls-server-name`, when the import names one, is left out of the trust (`:166-168`).
-- **TLS uses the reader's `caData`.** The cluster's trust mode holds for its Route as for its API (`:150-153`). On OpenShift
+  cluster's API client (`cmapi/src/cmapi/core/clients/kube.py:170`), in a client of its own, made on the first query and
+  closed with the cluster's client (`:125-127`, `:140-145`). The Route has its own host, so the API server's
+  `tls-server-name`, when the import names one, is left out of the trust (`:167-169`).
+- **TLS uses the reader's `caData`.** The cluster's trust mode holds for its Route as for its API (`:151-154`). On OpenShift
   the reader's `caData`, the ServiceAccount's `ca.crt`, holds the default ingress CA that signs the Route (the docstring's
   source is `cluster-kube-controller-manager-operator`, `manageServiceAccountCABundle`).
-- **A URL that is not https is refused before the token is sent** (`:159-161`), so a `thanosUrl` or a Route host cannot
+- **A URL that is not https is refused before the token is sent** (`:160-162`), so a `thanosUrl` or a Route host cannot
   send the token in clear text.
 - **The token is removed from every error.** A transport failure is `ClusterUnreachable` with its text redacted
-  (`:184-186`), and the Querier's own error and warnings are redacted before they are cut (`cmapi/src/cmapi/capacity/thanos.py:101-109`).
-  The redaction is the client's, from #420 (`cmapi/src/cmapi/core/clients/kube.py:191-193`).
+  (`:185-187`), and the Querier's own error and warnings are redacted before they are cut (`cmapi/src/cmapi/capacity/thanos.py:101-109`).
+  The redaction is the client's, from #420 (`cmapi/src/cmapi/core/clients/kube.py:192-194`).
 
 ## Why it is allowed
 
@@ -119,11 +119,11 @@ from the file. The file also creates the Namespace `cmapi-system` and the Servic
 | 2 (`examples/baseline/cmapi-reader-rbac.yaml:26-28`) | core: `pods`, `persistentvolumeclaims` | list | The delete thresholds count a namespace's pods and PVCs: `Pipeline.workload_counts` (`cmapi/src/cmapi/core/pipeline.py:256-262`) |
 | 3 (`examples/baseline/cmapi-reader-rbac.yaml:29-31`) | `rbac.authorization.k8s.io`: `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | get, list, watch | The adoption plan lists a namespace's RoleBindings in the same count: `Pipeline._unadopted_counts` (`cmapi/src/cmapi/core/pipeline.py:670-680`). No code reads the other three today |
 | 4 (`examples/baseline/cmapi-reader-rbac.yaml:32-34`) | `security.openshift.io`: `securitycontextconstraints` | get, list, watch | No code reads it today |
-| 5 (`examples/baseline/cmapi-reader-rbac.yaml:35-37`) | `user.openshift.io`: `users`, `groups`, `identities` | get, list, watch | The identity check reads `users/~`, which every authenticated user may read (`cmapi/src/cmapi/core/clients/kube.py:261-263`); no code lists the others today |
+| 5 (`examples/baseline/cmapi-reader-rbac.yaml:35-37`) | `user.openshift.io`: `users`, `groups`, `identities` | get, list, watch | The identity check reads `users/~`, which every authenticated user may read (`cmapi/src/cmapi/core/clients/kube.py:262-264`); no code lists the others today |
 | 6 (`examples/baseline/cmapi-reader-rbac.yaml:38-40`) | `quota.openshift.io`: `clusterresourcequotas` | get, list, watch | No code reads it today |
 | 7 (`examples/baseline/cmapi-reader-rbac.yaml:41-43`) | `redhatcop.redhat.io`: `groupsyncs`, `namespaceconfigs`, `groupconfigs` | get, list | No code reads it today |
 | 8 (`examples/baseline/cmapi-reader-rbac.yaml:44-47`) | `config.openshift.io`: `oauths`, `resourceNames: [cluster]` | get | No code reads it today |
-| 9 (`examples/baseline/cmapi-reader-rbac.yaml:48-50`) | `argoproj.io`: `applications` | get, list, watch | The sync poll reads the root Application: `ArgoCdSignal.status` (`cmapi/src/cmapi/core/sync.py:144`), called from `cmapi/src/cmapi/jobs/watch_sync.py:165` |
+| 9 (`examples/baseline/cmapi-reader-rbac.yaml:48-50`) | `argoproj.io`: `applications` | get, list, watch | The sync poll reads the root Application: `ArgoCdSignal.status` (`cmapi/src/cmapi/core/sync.py:188`), called from `cmapi/src/cmapi/jobs/watch_sync.py:165` |
 | 10 (`examples/baseline/cmapi-reader-rbac.yaml:51-53`) | `wgpolicyk8s.io`: `policyreports`, `clusterpolicyreports` | get, list, watch | The Policies tab's `ReportCache` watches both (`cmapi/src/cmapi/core/clients/policyreports.py:37`) |
 | 11 (`examples/baseline/cmapi-reader-rbac.yaml:54-56`) | `policies.kyverno.io`: `validatingpolicies`, `mutatingpolicies`, `generatingpolicies`, `deletingpolicies`, `imagevalidatingpolicies` | get, list, watch | Only `validatingpolicies` is read (`cmapi/src/cmapi/core/clients/policyreports.py:38`); the other four are not |
 | 12 (`examples/baseline/cmapi-reader-rbac.yaml:57-59`) | `kyverno.io`: `clusterpolicies`, `policies` | get, list | No code reads it today |
@@ -133,7 +133,7 @@ from the file. The file also creates the Namespace `cmapi-system` and the Servic
 | Object | Scope | API group and resources | Verbs | Why cmapi needs it |
 |---|---|---|---|---|
 | ClusterRole `cmapi-token-issuer` (`examples/baseline/cmapi-reader-rbac.yaml:13-17`) | cluster-wide | none: `rules: []` | none | A reserved name. Existing managed namespaces bind it to the reader through a RoleBinding that cmapi renders, and because the role is empty that binding grants the reader nothing there (`docs/02-technical-design-v2.md` says so under the reader's baseline). The baseline file has no binding to it |
-| Role `cmapi-reader-renew` and its RoleBinding (`examples/baseline/cmapi-reader-rbac.yaml:112-126`) | namespace `cmapi-system` | core: `serviceaccounts/token`, `resourceNames: [cmapi-reader]` | create | The reader renews its own token: `KubeClient.request_reader_token` (`cmapi/src/cmapi/core/clients/kube.py:252-259`), for `docs/20-cluster-token-renewal.md` |
+| Role `cmapi-reader-renew` and its RoleBinding (`examples/baseline/cmapi-reader-rbac.yaml:112-126`) | namespace `cmapi-system` | core: `serviceaccounts/token`, `resourceNames: [cmapi-reader]` | create | The reader renews its own token: `KubeClient.request_reader_token` (`cmapi/src/cmapi/core/clients/kube.py:253-260`), for `docs/20-cluster-token-renewal.md` |
 
 **The three grants for Thanos,** all in the namespace `openshift-monitoring`:
 
@@ -141,7 +141,7 @@ from the file. The file also creates the Namespace `cmapi-system` and the Servic
 |---|---|---|---|---|
 | Role and RoleBinding `cmapi-reader-thanos-route` (`examples/baseline/cmapi-reader-rbac.yaml:69-83`) | `openshift-monitoring` | `route.openshift.io`: `routes`, `resourceNames: [thanos-querier]` | get | Reads the Route's host: `ThanosQuerier._base_url` (`cmapi/src/cmapi/capacity/thanos.py:38-54`) |
 | RoleBinding `cmapi-reader-metrics-api` of the platform Role `cluster-monitoring-metrics-api` (`examples/baseline/cmapi-reader-rbac.yaml:88-93`) | `openshift-monitoring` | `monitoring.coreos.com`: `prometheuses/api`, `resourceNames: [k8s]` (the platform Role's own rule) | get, create, update | The Querier's kube-rbac-proxy checks it for every query: `ThanosQuerier.query` (`cmapi/src/cmapi/capacity/thanos.py:66-91`). cmapi only sends `GET` |
-| Role and RoleBinding `cmapi-reader-grant-check` (`examples/baseline/cmapi-reader-rbac.yaml:97-110`) | `openshift-monitoring` | `authorization.k8s.io`: `localsubjectaccessreviews` | create | The import check reviews the two grants above: `KubeClient.access_review` (`cmapi/src/cmapi/core/clients/kube.py:273-297`) |
+| Role and RoleBinding `cmapi-reader-grant-check` (`examples/baseline/cmapi-reader-rbac.yaml:97-110`) | `openshift-monitoring` | `authorization.k8s.io`: `localsubjectaccessreviews` | create | The import check reviews the two grants above: `KubeClient.access_review` (`cmapi/src/cmapi/core/clients/kube.py:274-298`) |
 
 **What the reader is not granted,** each read from the file:
 
@@ -176,13 +176,13 @@ With `usage.source: thanos`, the registry builds its import check with the usage
 (`cmapi/src/cmapi/capacity/usage.py:307-327`, `cmapi/src/cmapi/core/registry.py:539`). After the six checks pass, the
 cluster's import check runs `ClusterRegistry._usage_grants` (`cmapi/src/cmapi/core/registry.py:612-640`):
 
-1. **Discovery** of `monitoring.coreos.com/v1` (`cmapi/src/cmapi/core/clients/kube.py:299-305`).
+1. **Discovery** of `monitoring.coreos.com/v1` (`cmapi/src/cmapi/core/clients/kube.py:300-306`).
 2. **One LocalSubjectAccessReview per grant**, in `openshift-monitoring`: `get` on the Route `thanos-querier` (skipped with a
    `thanosUrl`), and `get` on `prometheuses/api` `k8s` (`cmapi/src/cmapi/core/registry.py:60-68`, `:626`). Each names the
    user `system:serviceaccount:cmapi-system:cmapi-reader` with the groups `system:serviceaccounts` and
    `system:serviceaccounts:cmapi-system`, and never `system:authenticated` (`:70-72`). The API server judges a review's user
    and groups as written, so a grant to every user, such as CRC's `cluster-monitoring-view` binding of another project,
-   does not count (`cmapi/src/cmapi/core/clients/kube.py:273-283`). A live query could not tell: kube-rbac-proxy reviews
+   does not count (`cmapi/src/cmapi/core/clients/kube.py:274-284`). A live query could not tell: kube-rbac-proxy reviews
    the token's own user with all its groups.
 
 The outcomes:

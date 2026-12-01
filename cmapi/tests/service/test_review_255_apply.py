@@ -79,10 +79,10 @@ def test_a_file_rename_does_not_prune_the_reapplied_quota():
     assert BASE + "resourcequota.yaml" in removed
     client = MemoryClient()
     d = ApplyDelivery(client)
-    d.apply_folder(previous)
+    d.apply_folder(previous, "abc-rnd")
     # Run watch_sync's own apply-and-prune block, with the real renderer and ApplyDelivery; no job, session or database.
     source = WATCH_SYNC.read_text()
-    start = source.index("            n = d.apply_folder(writes)")
+    start = source.index("            n = d.apply_folder(writes, row.namespace)")
     end = source.index('            repo.event(row, "applied"', start)
     exec(textwrap.dedent(source[start:end]), {"d": d, "files": files, "writes": files, "previous": previous,
                                              "row": SimpleNamespace(namespace="abc-rnd")})
