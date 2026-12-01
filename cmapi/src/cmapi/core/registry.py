@@ -89,13 +89,11 @@ PEM_BLOCKS = {f"-----BEGIN {label}-----": f"-----END {label}-----" for label in 
 class ClusterPolicy:
     cluster_id: str
     environment: str
-    gitops_path: str
+    gitops_path: str                              # always clusters/<clusterId> (#264): load_policies refuses another
     writes: bool = True
-    sync_signal: str = "poll"
     delivery: str | None = None
     thanos_url: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
-    metadata: dict[str, Any] = field(default_factory=dict)
     placement: dict[str, Any] = field(default_factory=dict)
     simulated_capacity: dict[str, str] | None = None
     cluster_tokens: TokenPolicy = field(default_factory=TokenPolicy)
@@ -249,17 +247,97 @@ def _placement_problem(block: Any) -> str | None:
     return None
 
 
+# Each key of a clusters.yaml entry, and what reads it (docs/18, "clusters.yaml and capacity.yaml"). Any other key is refused
+# (#264): a misspelt key would load as an entry without it, silently, as the API server's strict field validation refuses
+# "any unknown or duplicate fields" instead of dropping them (https://kubernetes.io/docs/reference/using-api/api-concepts/
+# #field-validation, read 2026-12-01).
+CLUSTER_KEYS = frozenset({"clusterId", "environment", "gitopsPath", "writes", "syncSignal", "delivery", "thanosUrl", "labels",
+                          "metadata", "placement", "simulatedCapacity", "clusterTokens"})
+# Keys that the design names and no built code honours yet (#264). Each takes only the value that does what cmapi does, so a
+# value that would be ignored stops the start, and the issue that builds the key is named in the refusal.
+GITOPS_PATH_ISSUE = "#766"
+SYNC_SIGNAL_ISSUE = "#767"
+CLUSTER_METADATA_ISSUE = "#768"
+
+
+def _not_built_problem(cid: str, e: Mapping[str, Any]) -> str | None:
+    """Why a key of the entry holds a value that cmapi would ignore, or None (#264)."""
+    folder = f"clusters/{cid}"
+    path = e.get("gitopsPath", folder)
+    if path != folder:
+        # core/render/manifests.py `folder()`, the Git reads, the Argo CD Application and the confirming read all take
+        # clusters/<clusterId>; another folder needs each of them to follow it.
+        return (f"gitopsPath {path!r} is not built: the folder of a cluster is always {folder} (core/render/manifests.py "
+                f"folder()); leave gitopsPath out or set it to {folder}. Another folder is {GITOPS_PATH_ISSUE}")
+    signal = e.get("syncSignal", "poll")
+    if signal != "poll":
+        # The worker reads each merged request's objects on a poll (jobs/watch_sync.py); no signal is pushed to it.
+        known = "notify is not built" if signal == "notify" else "the signals are poll and notify"
+        return (f"syncSignal {signal!r}: {known}; leave syncSignal out or set it to poll. notify for one cluster is "
+                f"{SYNC_SIGNAL_ISSUE}")
+    meta = e.get("metadata")
+    if meta not in (None, {}):
+        # docs/02, "Cluster metadata": region, zones, datacenter, provider and labels that selectors read; none is built.
+        return (f"metadata is not built: no code reads a cluster's region, zones, datacenter, provider or labels from it; "
+                f"use labels for what match.clusterSelector reads, and leave metadata out. Cluster metadata is "
+                f"{CLUSTER_METADATA_ISSUE}")
+    return None
+
+
+def _entries(raw: Any) -> tuple[list[tuple[Any, Any]], list[str]]:
+    """The (cluster ID, entry) pairs of a clusters.yaml, and the problems of its shape (#264). The file is a mapping with the
+    one key `clusters`, which holds a mapping of cluster ID to entry or a list of entries with their `clusterId`. Before, a
+    file with the mapping at the top level gave no cluster, silently, and one with the list stopped the start with an
+    AttributeError that named no file."""
+    if raw is None:
+        return [], []                         # an empty file: no cluster, as `clusters: {}`
+    if not isinstance(raw, Mapping):
+        what = "a list" if isinstance(raw, list) else f"a {type(raw).__name__}"
+        return [], [f"the file is a mapping with the one key clusters, not {what}: write the entries under clusters:"]
+    problems = [f"unknown top-level key {k!r}: the file has the one key clusters, and each cluster is an entry under it"
+                for k in raw if k != "clusters"]
+    entries = raw.get("clusters")
+    if entries is None:
+        return [], problems
+    if isinstance(entries, Mapping):
+        return list(entries.items()), problems
+    if not isinstance(entries, list):
+        return [], [*problems, f"clusters is a mapping of cluster ID to entry or a list of entries, not a "
+                               f"{type(entries).__name__}"]
+    out = []
+    for i, e in enumerate(entries):
+        cid = e.get("clusterId") if isinstance(e, Mapping) else None
+        if not isinstance(cid, str) or not cid:
+            problems.append(f"clusters[{i}]: an entry of the list is a mapping with its clusterId")
+            continue
+        out.append((cid, e))
+    return out, problems
+
+
 def load_policies(path: Path, allowed_environments: set[str],
                   token_defaults: TokenPolicy = TokenPolicy()) -> dict[str, ClusterPolicy]:
-    raw = yaml.safe_load(path.read_text()) or {}
-    entries = raw.get("clusters") or {}
-    items = entries.items() if isinstance(entries, dict) else ((e["clusterId"], e) for e in entries)
+    """The clusters.yaml entries, each checked: a problem anywhere stops the start with every problem named (ConfigError)."""
+    items, problems = _entries(yaml.safe_load(path.read_text()))
     out: dict[str, ClusterPolicy] = {}
-    problems: list[str] = []
+    seen: set[str] = set()
     for cid, e in items:
+        if not isinstance(e, Mapping):
+            problems.append(f"cluster {cid}: an entry is a mapping, not a {type(e).__name__}")
+            continue
+        if cid in seen:
+            problems.append(f"cluster {cid}: named twice")
+            continue
+        seen.add(cid)
+        unknown = sorted(map(str, set(e) - CLUSTER_KEYS))
+        if unknown:
+            problems.append(f"cluster {cid}: unknown keys {unknown}; an entry takes {sorted(CLUSTER_KEYS)}")
+            continue
         env = e.get("environment")
         if env not in allowed_environments:
             problems.append(f"cluster {cid}: environment {env!r} is not served by this instance")
+            continue
+        if (why := _not_built_problem(cid, e)) is not None:
+            problems.append(f"cluster {cid}: {why}")
             continue
         size = e.get("simulatedCapacity")
         if size is not None and (why := _size_problem(size)):
@@ -284,13 +362,12 @@ def load_policies(path: Path, allowed_environments: set[str],
             tokens = token_defaults.override(e.get("clusterTokens", {}))
         except ValueError as exc:
             raise ConfigError([f"clusters.yaml: {cid}.clusterTokens: {exc}"]) from exc
-        out[cid] = ClusterPolicy(cluster_id=cid, environment=env, gitops_path=e.get("gitopsPath", f"clusters/{cid}"),
-                                 writes=bool(e.get("writes", True)), sync_signal=e.get("syncSignal", "poll"),
-                                 delivery=e.get("delivery"), thanos_url=e.get("thanosUrl"),
-                                 labels=dict(e.get("labels") or {}), metadata=dict(e.get("metadata") or {}),
-                                 cluster_tokens=tokens, placement=dict(e.get("placement") or {}), simulated_capacity=e.get("simulatedCapacity"))
+        out[cid] = ClusterPolicy(cluster_id=cid, environment=env, gitops_path=f"clusters/{cid}",
+                                 writes=bool(e.get("writes", True)), delivery=e.get("delivery"), thanos_url=e.get("thanosUrl"),
+                                 labels=dict(e.get("labels") or {}), cluster_tokens=tokens,
+                                 placement=dict(e.get("placement") or {}), simulated_capacity=e.get("simulatedCapacity"))
     if problems:
-        raise ValueError("clusters.yaml: " + "; ".join(problems))
+        raise ConfigError([f"clusters.yaml: {p}" for p in problems])
     return out
 
 

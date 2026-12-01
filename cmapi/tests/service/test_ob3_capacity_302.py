@@ -88,7 +88,13 @@ def test_the_example_and_deployed_capacity_and_clusters_files_still_load(tmp_pat
         f = tmp_path / f"{env}-clusters.yaml"
         f.write_text(cm["data"]["clusters.yaml"])
         assert load_policies(f, {"dev", "rnd"})
-    assert load_policies(ROOT / "examples/local/config/clusters.yaml", {"dev", "rnd"})
+    # The local reference app's file (examples/local/app.py, adapters.py) also holds its own capacity keys, overcommit and
+    # targets, which cmapi reads from capacity.yaml and refuses in its clusters.yaml (#264): its clusters still load.
+    local = yaml.safe_load((ROOT / "examples/local/config/clusters.yaml").read_text())
+    f = tmp_path / "local-clusters.yaml"
+    f.write_text(yaml.safe_dump({"clusters": local["clusters"]}))
+    assert load_policies(f, {"dev", "rnd"})
+    assert load_policies(ROOT / "examples/config/clusters.yaml", {"prod"})
 
 
 @pytest.mark.parametrize("size, why", [
