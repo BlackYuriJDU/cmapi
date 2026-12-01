@@ -31,6 +31,9 @@ NS = "abc-ci-test-dev"
 PR_CHECKS = (ROOT / "cmapi/src/cmapi/jobs/pr_checks.py").read_text()
 CI_CONTEXTS = [re.search(rf'^{name} = "([^"]+)"$', PR_CHECKS, re.M)[1] for name in ("CONTEXT_KUBECONFORM", "CONTEXT_KYVERNO")]
 assert re.search(r"^CI_CONTEXTS = \[CONTEXT_KUBECONFORM, CONTEXT_KYVERNO\]$", PR_CHECKS, re.M), "pr_checks.py's CI_CONTEXTS changed"
+# The workflow file the worker asks GitHub for by default (#60), read from github.py's source for the same reason: importing
+# cmapi.core.git.github needs structlog, which that environment does not install either.
+CI_WORKFLOW = re.search(r'^    CI_WORKFLOW = "([^"]+)"$', (ROOT / "cmapi/src/cmapi/core/git/github.py").read_text(), re.M)[1]
 
 
 @pytest.fixture(scope="module")
@@ -86,7 +89,8 @@ def folder(root: Path) -> Path:
 
 def test_the_workflows_job_names_are_the_check_runs_the_worker_waits_for():
     """A check run of a workflow job takes the job's name: renaming one makes every request wait for syncTimeout and fail."""
-    wf = yaml.safe_load((TEMPLATE / "workflows/ci.yml").read_text())
+    # The worker asks GitHub for this workflow by its file name, and for its pull_request runs alone (#60).
+    wf = yaml.safe_load((TEMPLATE / "workflows" / CI_WORKFLOW).read_text())
     assert sorted(job["name"] for job in wf["jobs"].values()) == sorted(CI_CONTEXTS)
     assert wf[True]["pull_request"]["branches"] == ["main"], "on: pull_request to main (PyYAML reads the key on as True)"
     assert wf["permissions"] == {"contents": "read"}
