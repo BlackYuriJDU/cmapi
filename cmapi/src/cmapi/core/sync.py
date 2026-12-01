@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
 from cmapi.core import kube_yaml
-from cmapi.core.clients.kube import BadResponse, ClusterUnreachable, KubeClient, KubeError
+from cmapi.core.clients.kube import RESOURCES, BadResponse, ClusterUnreachable, KubeClient, KubeError
 from cmapi.core.plan_read import (Difference, Getter, PlanRead, Unreadable, defaulted_limit, read_plan,  # noqa: F401 (the API)
                                   removed_objects)
 from cmapi.core.ports import AppStatus
@@ -84,6 +84,10 @@ def _seconds(v: str | int) -> int:
     return int(v[:-1]) * units[v[-1]] if v[-1] in units else int(v)
 
 
+class PruneRefused(ValueError):
+    """An object the plan removes that the request may not delete. Nothing was deleted, and no retry can change that."""
+
+
 class ApplyDelivery:
     """Server-side apply of one namespace folder with the deliverer identity."""
 
@@ -101,10 +105,23 @@ class ApplyDelivery:
     def prune_objects(self, namespace: str, files: Mapping[str, str | None], previous: Mapping[str, str | None]) -> int:
         """Delete each object the previous folder holds and the plan does not (removed_objects): per object, so one dropped
         from a file that stays goes too, and one that moved to another file stays (#754). A delete of an object already
-        gone is a 404, which the client takes as done, so a :retry prunes again safely."""
+        gone is a 404, which the client takes as done, so a :retry prunes again safely.
+
+        A request deletes in its own namespace only, and exactly the object named. The previous folder is whatever Git held,
+        and the deliverer may delete in every managed namespace, so every removal is checked before the first delete
+        (PruneRefused): none names another namespace or a cluster-scoped kind, and each name is one URL path segment.
+        Kubernetes refuses ".", ".." and a name with "/" or "%" (apimachinery, IsValidPathSegmentName), and the HTTP client
+        resolves "..", so serviceaccounts/.. would be the Namespace itself."""
         removed = removed_objects(namespace, files, previous)
         for kind, ns, name in removed:
-            self.client.delete(kind, ns, name)
+            if ns != namespace:
+                raise PruneRefused(f"nothing pruned: {kind}/{name} names namespace {ns}, not the request's {namespace}")
+            if not RESOURCES[kind][1]:
+                raise PruneRefused(f"nothing pruned: {kind}/{name}: {kind} is not a namespaced kind")
+            if not isinstance(name, str) or name in (".", "..") or "/" in name or "%" in name:
+                raise PruneRefused(f"nothing pruned: {kind} name {name!r} is not one URL path segment")
+        for kind, _, name in removed:
+            self.client.delete(kind, namespace, name)
         return len(removed)
 
     def delete_namespace(self, namespace: str) -> None:

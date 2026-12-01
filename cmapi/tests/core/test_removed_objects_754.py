@@ -59,3 +59,19 @@ def test_the_read_requires_absent_exactly_the_objects_the_prune_deletes():
     assert [d.object for d in found.differences if d.removal] == ["ServiceAccount/gone", "RoleBinding/legacy-view"]
     pruned = {k: v for k, v in everything.items() if k not in removed_objects(NS, files, previous)}
     assert read_plan(lambda kind, ns, name: pruned.get((kind, ns, name)), NS, files, previous).ok
+
+
+def test_removals_distinguish_kind_and_namespace_and_deduplicate_across_files():
+    other_ns = {**KEPT_SA, "metadata": {"name": "kept", "namespace": "other-team"}}
+    other_kind = {**TOKEN_ISSUER, "metadata": KEPT_SA["metadata"]}
+    previous = {"one.yaml": dump(KEPT_SA, other_ns, other_kind), "two.yaml": dump(other_ns, other_kind)}
+    files = {"three.yaml": dump(KEPT_SA)}
+    assert removed_objects(NS, files, previous) == [("ServiceAccount", "other-team", "kept"), ("RoleBinding", NS, "kept")]
+
+
+def test_removals_use_exact_case_and_preserve_objects_across_versions_of_the_same_group():
+    renamed = {**LEGACY, "metadata": {**LEGACY["metadata"], "name": "Legacy-view"}}
+    new_version = {**TOKEN_ISSUER, "apiVersion": "rbac.authorization.k8s.io/v1beta1"}
+    previous = {"one.yaml": dump(LEGACY, TOKEN_ISSUER, GONE_SA)}
+    files = {"two.yaml": dump(renamed, new_version, {**GONE_SA, "kind": "serviceaccount"})}
+    assert removed_objects(NS, files, previous) == [("RoleBinding", NS, "legacy-view"), ("ServiceAccount", NS, "gone")]

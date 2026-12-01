@@ -33,7 +33,7 @@ from cmapi.core.git.oplog import Op
 from cmapi.core.lifecycle import Event as E, State as S
 from cmapi.core.observability import MERGE_CONFLICTS
 from cmapi.core.render.manifests import folder
-from cmapi.core.sync import ApplyDelivery, confirmed_by_read
+from cmapi.core.sync import ApplyDelivery, PruneRefused, confirmed_by_read
 from cmapi.jobs.delivery import (ADOPTION_STALE, APPLY_STARTED, adoption_stored, adoption_writes, apply_started, end_adoption,
                                  end_pr, mark_apply_started, mode_of, planned, pr_of, request_context)
 
@@ -120,6 +120,8 @@ def _apply(ctx: AppContext, repo: RequestRepo, jobs: JobRepo, row, job: JobRow) 
             op.set(objects=n, pruned=pruned, confirmed=ok, reason=why)
         if not ok:
             raise _NotYet(why)
+    except PruneRefused as exc:                          # the plan is applied and nothing was deleted: waiting cannot fix it
+        return _stop(ctx, repo, jobs, row, job, str(exc), started)
     except KubeError as exc:
         if exc.status == 409 and adoption_stored(row) is not None:   # a precondition of adoption_writes
             return _stop(ctx, repo, jobs, row, job, f"{ADOPTION_STALE}: {str(exc)[:160]}", started)

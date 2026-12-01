@@ -18,8 +18,8 @@ from cmapi.core.git.base import GitUnavailable, as_plan
 from cmapi.core.lifecycle import Event as E, State as S
 from cmapi.core.observability import LEAD_TIME, log
 from cmapi.core.render.manifests import folder
-from cmapi.core.sync import (ApplyDelivery, ArgoCdSignal, PlanRead, Unreadable, application_name, confirmed_by_read,
-                             deliverer_signal, not_synced, read_plan)
+from cmapi.core.sync import (ApplyDelivery, ArgoCdSignal, PlanRead, PruneRefused, Unreadable, application_name,
+                             confirmed_by_read, deliverer_signal, not_synced, read_plan)
 from cmapi.jobs.delivery import ADOPTION_STALE, adoption_stored, adoption_writes
 
 
@@ -182,6 +182,8 @@ def watch_sync(ctx: AppContext, s: Session, job: JobRow) -> None:
             ok, why = confirmed_by_read(_live(cache), row.namespace, files, previous, **_rules(ctx))
             if not ok:
                 raise _NotYet(why)
+    except PruneRefused as exc:                           # the plan is applied and nothing was deleted
+        return _refuse(repo, jobs, row, job, str(exc))
     except (_NotYet, ClusterUnreachable, KubeError, GitUnavailable) as exc:
         if waited > ctx.delivery.sync_timeout_seconds:
             if isinstance(exc, _Differs) and exc.found.only_removals:
