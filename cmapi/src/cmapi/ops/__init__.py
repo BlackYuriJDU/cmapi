@@ -196,7 +196,9 @@ def verify_namespace(sc: StepContext) -> StepResult:
     files, sha = ctx.pipeline.read_folder(cid, ns)
     if not files:
         return StepResult.skipped("the folder holds no manifest", outcome="empty")
-    read = read_plan(_live(ctx.registry.cache(cid)), ns, files, None, **_rules(ctx))
+    # Every object read live from the API server through the cluster's reader, never from the watch cache, as the read that
+    # ends a request does since #753 B4: a watch that missed an event would report a rebuilt cluster as matching.
+    read = read_plan(_live(ctx.registry.cache(cid).client), ns, files, None, **_rules(ctx))
     differences = [d.view() for d in read.differences]
     return StepResult.done(outcome="match" if read.ok else "drift", compared=read.compared, commit=sha,
                            differences=differences[:50], differenceCount=len(differences))

@@ -394,7 +394,7 @@ def test_rebuild_verify_reads_every_folder_against_the_cluster_and_reports_drift
     op_id = start(world, "rebuild-verify", {"cluster-id": "CRC"}).json()["operationId"]
     drive(ctx)
     view = get(world, op_id)
-    assert view["phase"] == "Succeeded"
+    assert view["phase"] == "Succeeded", [(r["item"], r["lastError"]) for r in view["steps"]]
     rows = {r["item"]: r for r in rows_of(view, "verify-namespace")}
     assert rows["kept"]["outputs"]["outcome"] == "match"
     assert rows["drifted"]["outputs"]["outcome"] == "drift" and rows["drifted"]["outputs"]["differenceCount"] == 1

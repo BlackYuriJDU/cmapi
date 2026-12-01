@@ -227,7 +227,8 @@ read under the engine's lock, so two starts with one key at the same moment star
 - The locks, in one order everywhere: a step's job locks its own row, then the engine's advisory lock, then the runs' rows; a
   cancel takes the engine's lock before its run's row. A scheduler pass touches only Pending rows and the Waiting rows it can
   lock without waiting (`SKIP LOCKED`), never a row whose job runs (`lock_engine`).
-- rebuild-verify reads each folder against the cluster with the read that ends a request (`read_plan`, #751), not Argo CD's
+- rebuild-verify reads each folder against the cluster with the read that ends a request (`read_plan`, #751), each object
+  read live from the API server and never from the watch cache (#753 B4), not Argo CD's
   sync status: "a deliverer's report is never the proof" (docs/02, "Delivery modes and the read that ends a request").
 
 ## Tests

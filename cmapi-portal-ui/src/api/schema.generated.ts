@@ -12838,7 +12838,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description A new random value for each new operation, such as a UUID, of at most 100 characters. Required. The same caller sending the same body with the same key gets the operation it started, in its current state, for as long as the operation is kept; the same key with another body is 409 `idempotency-replay`. */
+                /** @description A new random value for each new operation, such as a UUID, of at most 100 characters. Required. The same caller retrying the same body with the same key gets the original request in its current state: the operation that the key started, as `GET /api/v1/operations/{id}` returns it now, for as long as the operation is kept. The same key with another body is 409 `idempotency-replay`. */
                 "Idempotency-Key"?: string | null;
             };
             path?: never;

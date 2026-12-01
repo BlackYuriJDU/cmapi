@@ -131,10 +131,11 @@ class OperationPage(Api):
 def start_key(idempotency_key: str | None = Header(default=None, alias="Idempotency-Key",
                                                     examples=["0d5f3c1e-7a44-4f0b-9b55-3f1a2c8e6d10"],
                                                     description="A new random value for each new operation, such as a UUID, "
-                                                                "of at most 100 characters. Required. The same caller sending "
-                                                                "the same body with the same key gets the operation it "
-                                                                "started, in its current state, for as long as the operation "
-                                                                "is kept; the same key with another body is 409 "
+                                                                "of at most 100 characters. Required. The same caller retrying "
+                                                                "the same body with the same key gets the original request in "
+                                                                "its current state: the operation that the key started, as "
+                                                                "`GET /api/v1/operations/{id}` returns it now, for as long as "
+                                                                "the operation is kept. The same key with another body is 409 "
                                                                 "`idempotency-replay`.")) -> str:
     if not idempotency_key:
         raise Problem.bad_request("idempotency-key-required", "Idempotency-Key header is required on writes")
