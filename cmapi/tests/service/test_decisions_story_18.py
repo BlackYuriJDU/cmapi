@@ -11,7 +11,7 @@ from __future__ import annotations
 from sqlalchemy import select, text
 
 from cmapi.core.authz import RolePolicy
-from cmapi.core.db.models import ApprovalRow, AuditEventRow, ChangeRequestRow
+from cmapi.core.db.models import ApprovalRow, AuditEventRow, ChangeRequestRow, JobRow, RequestEventRow
 from cmapi.core.db.repo import JobRepo, RequestRepo
 from cmapi.core.git.workspace import request_branch
 from cmapi.jobs.delivery import branch_request
@@ -32,11 +32,23 @@ def db_clock(ctx):
         return s.execute(text("SELECT clock_timestamp()")).scalar_one()
 
 
-def decisions(ctx) -> list[AuditEventRow]:
+def stored_rows(ctx, model):
+    table = model.__table__
     with ctx.db.session() as s:
-        rows = list(s.scalars(select(AuditEventRow).where(AuditEventRow.action.like("request.%")).order_by(AuditEventRow.id)))
-        s.expunge_all()
-        return rows
+        return s.execute(select(table).order_by(*table.primary_key.columns)).all()
+
+
+def decision_state(ctx):
+    # A refusal must leave the request, both histories, the ledger and the queue as they were.
+    return {model.__tablename__: stored_rows(ctx, model) for model in
+            (ChangeRequestRow, RequestEventRow, ApprovalRow, AuditEventRow, JobRow)}
+
+
+def next_audit_event(ctx, previous):
+    current = stored_rows(ctx, AuditEventRow)
+    assert len(current) == len(previous) + 1
+    assert current[:-1] == previous
+    return current[-1]
 
 
 def status(client, keys, rid: str) -> str:
@@ -48,6 +60,7 @@ def test_each_decision_is_an_audit_event_with_who_when_and_what(world):
     approved, rejected = pending(client, keys, "payments-batch"), pending(client, keys, "payments-batch-2")
 
     # Refused decisions first: none of them may leave an audit event or change the request.
+    initial = decision_state(ctx)
     no_role = client.post(f"/api/v1/requests/{approved}:approve", json={}, headers=auth(keys, "ola", **OLA))
     not_eligible = client.post(f"/api/v1/requests/{approved}:approve", json={}, headers=auth(keys, "opal", **OPAL))
     no_comment = client.post(f"/api/v1/requests/{rejected}:reject", json={"comment": " "}, headers=auth(keys, "amy", **AMY))
@@ -63,7 +76,7 @@ def test_each_decision_is_an_audit_event_with_who_when_and_what(world):
         (no_role.text, not_eligible.text)
     assert no_comment.status_code == 422, no_comment.text
     assert [(r.status_code, r.json()["code"]) for r in other_env] == [(403, "environment-forbidden")] * 2, [r.text for r in other_env]
-    assert decisions(ctx) == []
+    assert decision_state(ctx) == initial
     assert (status(client, keys, approved), status(client, keys, rejected)) == ("pending_approval", "pending_approval")
 
     # The approval: one audit event, inside the call's time, and the approvals row with the group it counted for.
@@ -71,7 +84,7 @@ def test_each_decision_is_an_audit_event_with_who_when_and_what(world):
     r = client.post(f"/api/v1/requests/{approved}:approve", json={"comment": "sizing reviewed"}, headers=auth(keys, "amy", **AMY))
     after = db_clock(ctx)
     assert r.status_code == 200 and r.json()["status"] == "approved", r.text
-    [a] = decisions(ctx)
+    a = next_audit_event(ctx, initial["audit_events"])
     assert (a.actor_sub, a.actor_username, a.actor_client, a.action, a.target, a.detail) == \
         ("sub-amy", "amy", "cmapi-portal", "request.approve", approved, {"comment": "sizing reviewed"})
     assert before <= a.at <= after, (before, a.at, after)
@@ -87,7 +100,7 @@ def test_each_decision_is_an_audit_event_with_who_when_and_what(world):
     r = client.post(f"/api/v1/requests/{rejected}:reject", json={"comment": "Use the medium tier"}, headers=auth(keys, "amy", **AMY))
     after = db_clock(ctx)
     assert r.status_code == 200 and r.json()["status"] == "rejected", r.text
-    [_, b] = decisions(ctx)
+    b = next_audit_event(ctx, [*initial["audit_events"], a])
     assert (b.actor_sub, b.actor_username, b.actor_client, b.action, b.target, b.detail) == \
         ("sub-amy", "amy", "cmapi-portal", "request.reject", rejected, {"comment": "Use the medium tier"})
     assert before <= b.at <= after, (before, b.at, after)
@@ -100,10 +113,25 @@ def test_each_decision_is_an_audit_event_with_who_when_and_what(world):
     assert [(e["event"], e["by"]) for e in events][1:3] == [("approval", "amy"), ("approved", "amy")], events
 
     # A decision on a request that is no longer pending is refused, and is not recorded either.
+    decided = decision_state(ctx)
     again = [client.post(f"/api/v1/requests/{approved}:approve", json={}, headers=auth(keys, "amy", **AMY)),
              client.post(f"/api/v1/requests/{rejected}:reject", json={"comment": "again"}, headers=auth(keys, "amy", **AMY))]
     assert [(r.status_code, r.json()["code"]) for r in again] == [(409, "not-pending")] * 2, [r.text for r in again]
-    assert len(decisions(ctx)) == 2
+    assert decision_state(ctx) == decided
+
+
+def test_an_approval_is_audited_while_another_approval_is_still_needed(world):
+    client, ctx, _, _, _, keys = world
+    rid = pending(client, keys, "critical-payments")
+    previous = stored_rows(ctx, AuditEventRow)
+    before = db_clock(ctx)
+    r = client.post(f"/api/v1/requests/{rid}:approve", json={"comment": "first review"}, headers=auth(keys, "pat", **AMY))
+    after = db_clock(ctx)
+    assert r.status_code == 200 and r.json()["status"] == "pending_approval", r.text
+    event = next_audit_event(ctx, previous)
+    assert (event.actor_sub, event.actor_username, event.actor_client, event.action, event.target, event.detail) == (
+        "sub-pat", "pat", "cmapi-portal", "request.approve", rid, {"comment": "first review"})
+    assert before <= event.at <= after
 
 
 def queue(ctx, kind: str, rid: str, payload: dict | None = None) -> None:
@@ -144,7 +172,8 @@ def test_only_an_approved_request_gets_a_bot_branch_and_pr(world):
     ran = run_jobs(ctx)
     assert "push_branch" not in ran and "open_pr" not in ran, ran
     queue(ctx, "push_branch", refused)
-    run_jobs(ctx)
+    assert run_jobs(ctx) == ["push_branch"]
+    assert git.pushes == [request_branch("CRC", waiting)]
     head = push_by_hand(ctx, git, refused)
     queue(ctx, "open_pr", refused, head)
     run_jobs(ctx)
